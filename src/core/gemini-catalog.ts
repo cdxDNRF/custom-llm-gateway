@@ -446,6 +446,44 @@ function prettifyModelName(name: string, id: string): string {
   return stripped.replace(/(^|[-\s])([a-z])/g, (_m, sep: string, ch: string) => sep + ch.toUpperCase())
 }
 
+/**
+ * **静态模型目录**（2026-11-15 起 Gemini 渠道的唯一来源）。
+ *
+ * ## 为什么回到静态
+ *
+ * 见 `src/providers/extended.ts` 里 `catalogModels` 的注释：动态拉取 + 逐模型
+ * 真实推理探测，每 30 分钟烧掉 24 次调用，**自己就会把账号打进 429 冷却**，
+ * 用户随后正常调用收到「所有账号均不可用」。
+ *
+ * 上游 `src/index.ts` 的设计也是静态表（「Cloud Code 没有模型列表端点」），
+ * 只暴露 1 条主模型 + 4 档 `effortOptions` 下拉 —— 档位由下拉表达，
+ * 不再把同一模型的档位拆成多条目录项。
+ *
+ * ## 与 `expandTiers` 的关系
+ *
+ * `expandTiers` 保留（旧缓存折叠、历史族过滤仍用得上），但**不再被调用于
+ * 构造目录**。这里直接返回静态表，语义最直白。
+ */
+export function staticGeminiCatalog(): GeminiCatalogModel[] {
+  return [
+    {
+      id: 'gemini-3.8-flash',
+      name: 'Gemini-3.8-Flash',
+      contextWindow: 1_048_576,
+      maxTokens: 65_536,
+      supportsImage: true,
+      /**
+       * ⚠️ **必须 `true`**：上游对 `gemini-3.8-flash` 只认带档位后缀的名字
+       * （裸名 404）。`geminiModelSpec` 靠它决定是否拼 `-${tier}`。
+       * 漏掉这个字段会让所有请求 404 —— 实测翻车过一次。
+       */
+      needsEffortSuffix: true,
+      effortOptions: ['low', 'medium', 'high', 'tiered'],
+      defaultEffort: 'medium',
+    },
+  ]
+}
+
 /** 探测结果缓存文件（落盘，避免每次启动都重新探测）。 */
 function cachePath(dataDir: string): string {
   return join(dataDir, 'gemini-models.json')

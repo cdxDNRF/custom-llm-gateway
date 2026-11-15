@@ -859,18 +859,38 @@ export async function createGeminiProvider(
    * ⚠️ 必须**同步**可读（适配器的 `loadModels()` 是同步方法）⇒ 缓存读在
    *    构造前做一次、存进闭包变量，而不是在回调里 await。
    */
-  let catalogModels: readonly GeminiCatalogModel[] = []
-  try {
-    const { readCatalogCache, expandTiers } = await import('../core/gemini-catalog.js')
-    // ⚠️ 读缓存后**再展开一次**（幂等）：老缓存里存的是「未展开」的目录，
-    //    新代码要按 12 条暴露；已展开过的条目带 `pinnedTier`，不会重复展开。
-    catalogModels = expandTiers(readCatalogCache(dataDir) ?? [])
-    if (catalogModels.length > 0) {
-      gateway.logger.info(`Gemini 动态目录：已载入 ${catalogModels.length} 个模型（本地缓存）`)
-    }
-  } catch (error) {
-    gateway.logger.warn('Gemini 目录缓存读取失败，将使用静态表:', error)
-  }
+  /**
+   * ⚠️⚠️ **模型表改为静态**（2026-11-15，对齐上游设计 + 用户要求）。
+   *
+   * ## 为什么放弃「动态拉取 + 逐模型探测」
+   *
+   * 原实现：每 30 分钟调 `fetchAvailableModels` 拉 12 个族，再**逐个真实推理**
+   * 探测可用性（每个族最多 2 次请求 ⇒ 一轮 24 次调用）。
+   *
+   * 代价（实际造成故障）：
+   * - **烧配额**：探测走的是同一个账号，24 次真实推理白白消耗额度
+   * - **触发上游限流**：探测自己会把账号打进 429 冷却，用户随后正常调用
+   *   就收到「所有账号均不可用（限流或额度耗尽）」—— 与本轮报障完全吻合
+   * - **目录内容反复摇摆**：429/503 会被判成「暂时不可用」，导致模型列表
+   *   在 12 条 / 4 条 / 3 条之间跳动，用户无所适从
+   *
+   * 上游 `src/index.ts` 的注释写得很明确：
+   * 「模型表是**静态**的（用户拍板：不拉远端目录，Cloud Code 没有模型列表端点）」，
+   * 它只暴露 **1 条** `gemini-3.8-flash` + 4 档 `effortOptions` 下拉。
+   *
+   * ## 现在的行为
+   *
+   * - 目录 = `GEMINI_FALLBACK_MODELS`（1 条，带 `effortOptions` 下拉）
+   * - **不联网、不探测**（`fetchRemoteModels` 不再注入）
+   * - 「重拉模型目录」按钮对该渠道变成无操作（适配器没有远端来源）
+   *
+   * ⚠️ 这**不是功能退化**：Cloud Code 本来就没有「列出模型」的端点，
+   *    原来那 12 个族是硬拉 + 猜后缀拼出来的，稳定性远不如一个确定可用的模型
+   *    加四档下拉。
+   */
+  const catalogModels: readonly GeminiCatalogModel[] = (await import('../core/gemini-catalog.js'))
+    .staticGeminiCatalog()
+  gateway.logger.info(`Gemini 目录：静态表 ${catalogModels.length} 条（不拉远端、不探测）`)
 
   /**
    * ⚠️⚠️ **探测期的"先有鸡还是先有蛋"**（真实缺陷，2026-10-15，写完即被实测抓住）：
@@ -1017,264 +1037,25 @@ export async function createGeminiProvider(
      * ⚠️ 探测成本：每个候选一次真实推理（约 1–3s），19 个候选约 20–60s。
      *    故结果**落盘缓存**，只在用户显式点「重拉」时才跑。
      */
+    /**
+     * **「重拉模型目录」在本渠道是空操作**（2026-11-15 改为静态表）。
+     *
+     * 原实现会拉 `fetchAvailableModels`（12 个族）再**逐个真实推理探测**，
+     * 一轮 24 次调用。代价是烧配额 + 把账号打上限流冷却，用户随后正常调用
+     * 就收到「所有账号均不可用（限流或额度耗尽）」—— 这正是本轮报障的原因。
+     *
+     * 上游 `src/index.ts` 的设计也是静态表（注释原文：「模型表是**静态**的
+     * （用户拍板：不拉远端目录，Cloud Code 没有模型列表端点）」），
+     * 只暴露 1 条主模型 + 4 档 `effortOptions` 下拉。
+     *
+     * ⇒ 保留按钮（前端一致），但**不再联网**。返回当前条数即可。
+     */
     refreshModelsImpl: async () => {
-      const [{ fetchAvailableModels, writeCatalogCache, looksDeprecated, expandTiers }, { GEMINI_ENDPOINTS }] =
-        await Promise.all([
-          import('../core/gemini-catalog.js'),
-          import('../../vendor/src/gemini.js') as Promise<{ GEMINI_ENDPOINTS: readonly string[] }>,
-        ])
-      // 取一条可用凭据（第一个启用的账号）。
-      const accounts = (await pool.listAccounts('gemini')).filter((a) => a.enabled)
-      const account = accounts[0]
-      if (account === undefined) throw new Error('Gemini 没有已启用的账号，无法拉取目录')
-      const raw = gateway.credentials.get(account.credentialRef)
-      if (raw === undefined) throw new Error('Gemini 凭据缺失，请重新登录')
-      const credential = JSON.parse(raw) as { access_token?: string; cloudaicompanionProject?: string }
-      const accessToken = credential.access_token ?? ''
-      if (accessToken.length === 0) throw new Error('Gemini 凭据无 access_token，请重新登录')
-
-      let candidates: readonly GeminiCatalogModel[] = []
-      for (const endpoint of GEMINI_ENDPOINTS) {
-        candidates = await fetchAvailableModels({ accessToken, project: credential.cloudaicompanionProject, endpoint })
-        if (candidates.length > 0) break
-      }
-      if (candidates.length === 0) throw new Error('上游未返回可用模型列表（端点或凭据可能已变）')
-
-      /**
-       * ⚠️⚠️ **补上 `fetchAvailableModels` 拿不到的新模型**（2026-11-14 用户报障）。
-       *
-       * ## 现象
-       *
-       * 用户：「gemini-4-hydrogen 响应不了？同样账号的 CPA 反代倒是有这个模型」。
-       *
-       * ## 排查结论（三条实测）
-       *
-       * | 检查 | 结果 |
-       * |---|---|
-       * | 我们的 `fetchAvailableModels` | 只返回 **12 个**基础族，**不含** hydrogen / argon |
-       * | `loadCodeAssist` 的 `capabilityHints` | **本账号没有该字段**（返回 free-tier，无 hints） |
-       * | 经 CPA 调 `gemini-4-hydrogen-xhigh` | ✅ **200，返回 "OK"** |
-       *
-       * ⇒ 模型确实可用，但**两个上游列表接口都不给我们这份清单**。
-       *    CPA 的 31 个 id 大概是它历史上用 Pro 账号时缓存下来的。
-       *
-       * ## 做法：手动追加 + 正常探测
-       *
-       * `gemini-catalog.ts` 的 `MANUAL_FAMILIES` 里列了用户要的族，
-       * 这里并进候选 —— **它们仍会走下面的逐个探测**：
-       * 探不通的自然被剔除，探得通的按 `needsEffortSuffix` 决定是否展开档位。
-       *
-       * 这样既能拿到新模型，又不会把「上游不认的名字」硬塞给用户。
-       */
-      {
-        const { withManualFamilies } = await import('../core/gemini-catalog.js')
-        const before = candidates.length
-        candidates = withManualFamilies(candidates)
-        if (candidates.length > before) {
-          gateway.logger.info(
-            `Gemini 目录补充：手动追加 ${candidates.length - before} 个族`
-            + `（${candidates.slice(before).map((m) => m.id).join(', ')}）`,
-          )
-        }
-      }
-
-      /**
-       * ⚠️ **先把候选写进目录**，否则下面的探测会被自己的门控拒绝
-       *    （见 adapter 构造处那段"先有鸡还是先有蛋"的注释）。
-       *
-       * ⚠️⚠️ **但必须过滤**（2026-11-14 真实缺陷）：原来直接 `= candidates`，
-       *    而上游候选里含**全部历史族**（`gemini-2.5-*` / `gemini-3.1-*` /
-       *    `gemini-3.5-flash-lite` …，共 12 个）。这些本该被 `isKeptFamily` 排掉，
-       *    漏过滤的后果是：**探测期间**（以及探测失败时）界面会短暂/持续显示
-       *    一堆用户明确说不要的旧模型。
-       *
-       * 用 `expandTiers` 做同样的归一（它现在是「过滤 + 折叠」，
-       * 不再展开档位）—— 保证「探测期目录」与「最终目录」用同一套规则。
-       */
-      {
-        const { expandTiers } = await import('../core/gemini-catalog.js')
-        catalogModels = expandTiers(candidates)
-      }
-
-      /**
-       * 逐个探测可用性。
-       *
-       * ⚠️⚠️ **必须直连上游，不能走 `adapter.stream()`**（真实缺陷，2026-10-15，
-       * 实测抓到）：`stream()` 会经 `resolveCredential` → `getAvailableAccount`，
-       * 而后者在**每次都失败**时会**把该模型写进账号的限流标记**。
-       * 于是探测本身把账号打上 12 个模型的限流标记，后续候选全部被自己的
-       * 限流机制拒绝 —— 日志里表现为连 `claude-sonnet-4-6` 这种**明明可用**的
-       * 模型也报"所有账号均不可用（限流或额度耗尽）"，最终只剩 2 个。
-       *
-       * 探测只是问"这个模型名上游认不认"，与账号池选号无关 ⇒ 直接用凭据打
-       * 上游，**不碰账号池**（自然也不产生任何标记）。
-       */
-      const { translateGeminiRequest, consumeGeminiSse } = await import('../../vendor/src/gemini-messages.js')
-      const { geminiHeaders, newGeminiRequestId } = await import('../../vendor/src/gemini.js')
-      const project = credential.cloudaicompanionProject ?? 'aicode-consumers'
-      const usable: GeminiCatalogModel[] = []
-      for (const model of candidates) {
-        try {
-          /**
-           * ⚠️⚠️ **档位后缀是"按模型族"决定的，不能统一加**（真实缺陷，2026-10-15，
-           * 实测把 11 个可用模型误判成 404）。
-           *
-           * 逐名实测的对照表：
-           *
-           * | 模型 | 裸名 | 加 `-medium` |
-           * |---|---|---|
-           * | `gemini-3.8-flash` | ❌ 404 | ✅ **必须带后缀** |
-           * | `gpt-oss-120b` | ❌ 404 | ✅ **必须带后缀** |
-           * | `claude-sonnet-4-6` | ✅ **裸名可用** | ❌ 404 |
-           * | `claude-opus-4-6-thinking` | ✅ **裸名可用** | — |
-           * | `gemini-3-flash` | ✅ **裸名可用** | ❌ 404 |
-           * | `gemini-2.5-flash` | ✅ **裸名可用** | ❌ 404 |
-           *
-           * 故策略：**先裸名、失败再试 `-medium`**（两个都不行才剔除）。
-           * 每条探测最多两次请求，但正确性远比省一次请求重要。
-           */
-          /**
-           * ⚠️ **固定档位的族（hydrogen/argon）不能按常规试名**（2026-11-14）。
-           *
-           * 它们的**裸名与 low/medium/high 全 404，只有 `-xhigh` / `-high` 可用**
-           * （与 CPA 暴露的一致）。而下面「先裸名、再试 -medium」的常规策略
-           * 对它们只会试两个必然失败的名字。
-           *
-           * 故：带 `-xhigh`/`-high` 后缀的 id **只试它自己**，且用**对应的档位**
-           * （xhigh→high tier、high→high tier）—— 档位与后缀不匹配时上游可能
-           * 直接 404（实测：`-xhigh` + tier=medium ⇒ 失败）。
-           */
-          const fixedTier = /-xhigh$/.test(model.id)
-            ? 'high'
-            : /-high$/.test(model.id) && /^gemini-4-/.test(model.id) ? 'high' : undefined
-          /**
-           * ⚠️ **固定档位族要试「裸名」**（2026-11-14 实测补齐）。
-           *
-           * 对照：CPA 反代调用 `gemini-4-hydrogen-xhigh` 成功后，**响应里的
-           * `model` 字段是 `gemini-4-hydrogen`（裸名）** —— 说明它发给上游的
-           * 模型名可能不带后缀，档位靠 `thinkingLevel` 之类参数表达。
-           *
-           * 故对这些族试三个名字：裸名 / 原 id / 裸名+medium，
-           * 全部失败才剔除（多一次请求换正确性）。
-           */
-          const baseId = fixedTier === undefined ? undefined : model.id.replace(/-(xhigh|high)$/, '')
-          const candidateNames = fixedTier === undefined
-            ? [model.id, `${model.id}-medium`]
-            : [baseId!, model.id, `${baseId!}-medium`]
-          let text = ''
-          let probed = false
-          /** 实测哪个名字成功 ⇒ 据此决定"是否要档位后缀"（见 needsEffortSuffix）。 */
-          let usedSuffix: boolean | undefined
-          for (const upstream of candidateNames) {
-            // ⚠️ `thinkingBudget` 必须**小于** `maxTokens`（上游硬要求，Antigravity
-            //    API 文档明示 "maxOutputTokens must be GREATER than thinkingBudget"）。
-            const envelope = translateGeminiRequest({
-              modelId: model.id,
-              spec: { upstream, tier: fixedTier ?? 'medium', thinkingBudget: 2000, includeThoughts: true },
-              messages: [{ role: 'user', content: [{ type: 'text', text: 'Reply exactly: OK' }] }],
-              project,
-              sessionLane: 'probe',
-              requestId: newGeminiRequestId(),
-              maxTokens: 8192,
-            } as never)
-            const response = await fetch(`${GEMINI_ENDPOINTS[0]}/v1internal:streamGenerateContent?alt=sse`, {
-              method: 'POST',
-              headers: geminiHeaders(credential as never),
-              body: JSON.stringify(envelope),
-              signal: AbortSignal.timeout(30_000),
-            })
-            if (!response.ok) {
-              const errorText = await response.text().catch(() => '')
-              /**
-               * ⚠️⚠️ **429 / 5xx 不是「模型不可用」，是「现在问不了」**（真实缺陷，2026-11-14）。
-               *
-               * 实测（本机直接探上游，绕开目录）：
-               *
-               * | 名字 | 状态 | 含义 |
-               * |---|---|---|
-               * | `claude-opus-5-5` | 404 | 裸名确实不存在（要加档位后缀） |
-               * | `claude-opus-5-5-medium` | **429** `Individual quota reached` | **模型在，只是配额用完了** |
-               *
-               * 原代码 `if (!response.ok) continue` 把两者混为一谈 ⇒ 两个名字都"失败"
-               * ⇒ 判定「模型已下线」⇒ **从目录里永久剔除**。
-               * 后果：配额恢复后目录也不会自己长回来，用户看到「Code Assist 只剩 3 个模型」。
-               *
-               * 正确做法：**遇到 429 / 5xx 直接放弃本次探测，并保留原目录里该模型的条目**
-               * （`abort: true` 让外层不再尝试下一个名字、也不剔除）。
-               */
-              const transient = response.status === 429
-                || response.status === 500
-                || response.status === 502
-                || response.status === 503
-                || response.status === 504
-              if (transient) {
-                throw new TransientProbeError(
-                  `上游 ${response.status}（暂时不可用，保留原条目）：${errorText.slice(0, 120)}`,
-                )
-              }
-              continue
-            }
-            const body = response.body
-            if (body === null) continue
-            probed = true
-            for await (const chunk of consumeGeminiSse({ body }) as AsyncIterable<{ type?: string; text?: string }>) {
-              if (chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
-              if (text.length > 200) break
-            }
-            if (!looksDeprecated(text)) {
-              // 记下成功的形式：裸名成功 ⇒ 不需要后缀；`-medium` 成功 ⇒ 需要。
-              usedSuffix = upstream !== model.id
-              break
-            }
-            // 命中"已下线"文案：换下一个名字也没用，直接标记不可用。
-            probed = false
-            break
-          }
-          if (!probed) {
-            gateway.logger.info(`Gemini 模型 ${model.id} 不可用（裸名与档位名均失败或已下线），已剔除`)
-            continue
-          }
-          // ⚠️ 把实测出的"是否需要后缀"写回目录条目 —— 适配器拼 upstream 时按它决定，
-          //    否则 claude / gemini-2.5 系会被拼上后缀而 404。
-          usable.push({ ...model, needsEffortSuffix: usedSuffix ?? true })
-        } catch (error) {
-          if (error instanceof TransientProbeError) {
-            /**
-             * **暂时性失败（429/5xx）：保留原条目，不剔除。**
-             *
-             * 为什么保留而不是丢弃：目录是「用户能看到哪些模型」的唯一来源，
-             * 因为一次配额耗尽就永久删掉条目，配额恢复后也不会自己回来 ——
-             * 用户只能手动点「重拉」碰运气。保留原条目最多是「暂时用不了」，
-             * 而删除是「彻底看不见」。
-             */
-            gateway.logger.info(`Gemini 模型 ${model.id} 暂时不可用，保留原条目（${error.message}）`)
-            usable.push(model)
-            continue
-          }
-          gateway.logger.warn(`Gemini 模型 ${model.id} 探测失败，已剔除:`, error)
-        }
-      }
-
-      if (usable.length === 0) throw new Error('全部候选模型都探测失败，保留原目录')
-      /**
-       * **把「一个模型 + 档位下拉」展开成独立模型条目**（2026-11-09，用户要求）。
-       *
-       * 探测写回的 `needsEffortSuffix` 是**实测值**，`expandTiers` 只对
-       * `=== true` 的族展开（三档实测全通的那 3 个）；只认裸名的族保持单条目
-       * —— 展开它们会得到一堆必然 404 的模型名。
-       *
-       * ⚠️ 缓存里存的是**展开后**的目录：下次启动直接读出 12 条，
-       *    不必重探测（探测有成本，每个模型一次真实推理）。
-       */
-      const expanded = expandTiers(usable)
-      catalogModels = expanded
-      writeCatalogCache(dataDir, expanded)
       gateway.logger.info(
-        `Gemini 目录已更新：${expanded.length} 个模型条目（探测可用 ${usable.length} 个，`
-        + `其中 ${usable.filter((m) => m.needsEffortSuffix === true).length} 个按档位展开）`,
+        `Gemini 模型表是静态的（${catalogModels.length} 条），无需重拉 —— `
+        + 'Cloud Code 没有模型列表端点；改档位请用模型上的思考强度下拉',
       )
-      gateway.logger.info(`Gemini 目录已更新：${usable.length} 个可用模型（候选 ${candidates.length} 个）`)
-      return { count: usable.length }
+      return { count: catalogModels.length }
     },
 
     /**
