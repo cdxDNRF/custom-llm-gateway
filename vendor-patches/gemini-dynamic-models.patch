@@ -1,7 +1,29 @@
-diff --git a/vendor/src/gemini.ts b/vendor/src/gemini.ts
 --- a/vendor/src/gemini.ts
 +++ b/vendor/src/gemini.ts
-@@ -534,19 +534,86 @@
+@@ -448,6 +448,22 @@
+   readonly supportsImage: boolean
+   readonly effortOptions?: readonly string[]
+   readonly defaultEffort?: string
++  /**
++   * **该模型族是否必须带档位后缀**（本仓库扩展，见 `geminiModelSpec`）。
++   *
++   * ⚠️ 上游对 `gemini-3.8-flash` / `claude-opus-5-5` 这些族**只认带后缀的名字**
++   * （裸名 404），对 `gemini-3-flash` / `gemini-2.5-*` 则只认裸名。
++   * 由探测阶段实测写回，`geminiModelSpec` 据此决定要不要拼 `-${tier}`。
++   */
++  readonly needsEffortSuffix?: boolean
++  /**
++   * **固定档位**（本仓库扩展）：非空时忽略外部 `effort`，恒用该档。
++   *
++   * 用于「档位已写进模型名」的条目（历史上展开成 12 条时的形态）。
++   * 现在目录回退成「一族一条 + 档位下拉」，该字段通常为 undefined，
++   * 但适配器仍需读取（旧缓存兼容）。
++   */
++  readonly pinnedTier?: 'low' | 'medium' | 'high'
+ }
+ 
+ /**
+@@ -534,19 +550,105 @@
   * **加第二个模型时必须先用 `modelId` 选 upstream** —— 否则表里两个模型会撞车
   * （用户选 A、实际跑 B），症状与上述宽容完全相同。
   */
@@ -84,7 +106,26 @@ diff --git a/vendor/src/gemini.ts b/vendor/src/gemini.ts
 +   * - **回退到 canonical**（旧形态：裸 id + 档位下拉）：按 `needsSuffix` 决定
 +   *   拼不拼 —— 这是上游各模型族的实测差异（见下方对照表）。
 +   */
-+  const upstream = exact !== undefined
++  /**
++   * ⚠️⚠️ **`exact` 命中时仍要按 `needsEffortSuffix` 判断**（2026-11-15 真实缺陷）。
++   *
++   * 原逻辑：`exact !== undefined ? exact.id : ...` —— 假设「exact 命中的 id
++   * 本身已带档位后缀」（那是 2026-11-09「展开成 12 条」时代的形态）。
++   *
++   * 但 2026-11-14 用户要求**回退成「一族一条 + 档位下拉」**后，目录里的 id
++   * 变回了**裸名** `gemini-3.8-flash`，于是 `exact.id` 也是裸名 ⇒ 上游
++   * **404 `Requested entity was not found`**（实测：直连带后缀 200，裸名 404）。
++   *
++   * 症状极具误导性：网关把它当成「所有账号不可用（限流或额度耗尽）」，
++   * 而真实原因是**模型名拼错了**，与账号额度毫无关系。
++   *
++   * 正确判据：**看这个族需不需要后缀**（`needsEffortSuffix`），
++   * 而不是看 id 里是不是已经带了。两者解耦后：
++   * - 展开态（id=`claude-opus-5-5-high`，pinnedTier 存在）：`exact.id` 已完整 ⇒ 直接用作 upstream
++   * - 族态（id=`gemini-3.8-flash`，needsEffortSuffix=true）：拼 `-${tier}`
++   * - 只认裸名的族（`gemini-3-flash`，needsEffortSuffix=false）：用 canonical
++   */
++  const upstream = pinned !== undefined && exact !== undefined
 +    ? exact.id
 +    : needsSuffix ? `${canonical}-${tier}` : canonical
    return {
@@ -93,7 +134,6 @@ diff --git a/vendor/src/gemini.ts b/vendor/src/gemini.ts
      tier,
      thinkingBudget: geminiThinkingBudget(tier),
      includeThoughts: true,
-diff --git a/vendor/src/gemini-adapter.ts b/vendor/src/gemini-adapter.ts
 --- a/vendor/src/gemini-adapter.ts
 +++ b/vendor/src/gemini-adapter.ts
 @@ -303,6 +303,19 @@
@@ -126,7 +166,35 @@ diff --git a/vendor/src/gemini-adapter.ts b/vendor/src/gemini-adapter.ts
      return geminiFallbackEntries()
    }
  
-@@ -516,7 +532,20 @@
+@@ -356,8 +372,25 @@
+    * ⚠️ **2026-10-08 Task 7b**：该同步契约（连同上面这条缺陷史）已在
+    * `src/model-catalog.ts` 的 `syncCatalog` 上统一持有；此处只剩委托。
+    */
+-  listAllModels(): readonly { id: string; name: string }[] {
+-    return this.catalog.listAllModels()
++  listAllModels(): readonly { id: string; name: string; effortOptions?: readonly string[] }[] {
++    /**
++     * ⚠️⚠️ **必须补上 `effortOptions`**（2026-11-14 回退档位展开时发现）。
++     *
++     * `this.catalog.listAllModels()` 走的是共享骨架（`model-catalog.ts`），
++     * 那里只透传 id/name/isFree，把档位信息丢掉了 ⇒ 模型列表没有档位下拉。
++     *
++     * 这里按 id 从**本家静态/动态条目**补回来（本家目录里 `effortOptions`
++     * 是权威来源，见 `geminiModelEntry` 的构造）。
++     */
++    const withEffort = new Map(
++      this.loadModels().map((entry) => [entry.id, entry.effortOptions] as const),
++    )
++    return this.catalog.listAllModels().map((model) => {
++      const effortOptions = withEffort.get(model.id)
++      return effortOptions === undefined || effortOptions.length === 0
++        ? model
++        : { ...model, effortOptions }
++    })
+   }
+ 
+   /**
+@@ -516,7 +549,20 @@
      // ⚠️ 限流标记 / `account.test` 探测链路传来的是**带档位的名字**
      // （写标记用请求原始 id），先归一化再查表 —— 否则「测一下被限流的
      // 档位」会被误拒（探测功能回归）。
@@ -148,7 +216,7 @@ diff --git a/vendor/src/gemini-adapter.ts b/vendor/src/gemini-adapter.ts
      if (entry === undefined) {
        throw new LlmError(
          `gemini: 模型 "${options.model}" 不在本 provider 目录中（仅支持 ${GEMINI_UPSTREAM_FLASH}）`,
-@@ -545,7 +574,19 @@
+@@ -545,7 +591,19 @@
        && declared?.efforts.some((item) => String(item.id) === requested) === true
        ? requested
        : undefined
@@ -169,7 +237,6 @@ diff --git a/vendor/src/gemini-adapter.ts b/vendor/src/gemini-adapter.ts
  
      /**
       * 会话自动命名（`purpose: 'session-title'`）的思考与预算决策（issue IKKVDH）。
-diff --git a/vendor/src/gemini-messages.ts b/vendor/src/gemini-messages.ts
 --- a/vendor/src/gemini-messages.ts
 +++ b/vendor/src/gemini-messages.ts
 @@ -432,11 +432,28 @@
@@ -203,7 +270,6 @@ diff --git a/vendor/src/gemini-messages.ts b/vendor/src/gemini-messages.ts
    config.thinkingConfig = thinkingConfig
    if (temperature !== undefined) config.temperature = temperature
    return config
-diff --git a/vendor/src/gemini-credits.ts b/vendor/src/gemini-credits.ts
 --- a/vendor/src/gemini-credits.ts
 +++ b/vendor/src/gemini-credits.ts
 @@ -175,6 +175,17 @@
@@ -318,65 +384,6 @@ diff --git a/vendor/src/gemini-credits.ts b/vendor/src/gemini-credits.ts
 +    ...(groups.length > 0 ? { groups } : {}),
    }
 -  return { balance: toGeminiCreditBalance(fiveHour, weekly) }
- }
- 
- /**
-diff --git a/vendor/src/gemini-adapter.ts b/vendor/src/gemini-adapter.ts
-index b1dbb09..e470987 100644
---- a/vendor/src/gemini-adapter.ts
-+++ b/vendor/src/gemini-adapter.ts
-@@ -372,8 +372,25 @@ export class GeminiAdapter extends LlmAdapter {
-    * ⚠️ **2026-10-08 Task 7b**：该同步契约（连同上面这条缺陷史）已在
-    * `src/model-catalog.ts` 的 `syncCatalog` 上统一持有；此处只剩委托。
-    */
--  listAllModels(): readonly { id: string; name: string }[] {
--    return this.catalog.listAllModels()
-+  listAllModels(): readonly { id: string; name: string; effortOptions?: readonly string[] }[] {
-+    /**
-+     * ⚠️⚠️ **必须补上 `effortOptions`**（2026-11-14 回退档位展开时发现）。
-+     *
-+     * `this.catalog.listAllModels()` 走的是共享骨架（`model-catalog.ts`），
-+     * 那里只透传 id/name/isFree，把档位信息丢掉了 ⇒ 模型列表没有档位下拉。
-+     *
-+     * 这里按 id 从**本家静态/动态条目**补回来（本家目录里 `effortOptions`
-+     * 是权威来源，见 `geminiModelEntry` 的构造）。
-+     */
-+    const withEffort = new Map(
-+      this.loadModels().map((entry) => [entry.id, entry.effortOptions] as const),
-+    )
-+    return this.catalog.listAllModels().map((model) => {
-+      const effortOptions = withEffort.get(model.id)
-+      return effortOptions === undefined || effortOptions.length === 0
-+        ? model
-+        : { ...model, effortOptions }
-+    })
-   }
- 
-   /**
-diff --git a/vendor/src/gemini.ts b/vendor/src/gemini.ts
-index 0ba4595..8558f92 100644
---- a/vendor/src/gemini.ts
-+++ b/vendor/src/gemini.ts
-@@ -448,6 +448,22 @@ export interface GeminiModelEntry {
-   readonly supportsImage: boolean
-   readonly effortOptions?: readonly string[]
-   readonly defaultEffort?: string
-+  /**
-+   * **该模型族是否必须带档位后缀**（本仓库扩展，见 `geminiModelSpec`）。
-+   *
-+   * ⚠️ 上游对 `gemini-3.8-flash` / `claude-opus-5-5` 这些族**只认带后缀的名字**
-+   * （裸名 404），对 `gemini-3-flash` / `gemini-2.5-*` 则只认裸名。
-+   * 由探测阶段实测写回，`geminiModelSpec` 据此决定要不要拼 `-${tier}`。
-+   */
-+  readonly needsEffortSuffix?: boolean
-+  /**
-+   * **固定档位**（本仓库扩展）：非空时忽略外部 `effort`，恒用该档。
-+   *
-+   * 用于「档位已写进模型名」的条目（历史上展开成 12 条时的形态）。
-+   * 现在目录回退成「一族一条 + 档位下拉」，该字段通常为 undefined，
-+   * 但适配器仍需读取（旧缓存兼容）。
-+   */
-+  readonly pinnedTier?: 'low' | 'medium' | 'high'
  }
  
  /**

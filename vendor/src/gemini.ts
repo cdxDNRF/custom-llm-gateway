@@ -625,7 +625,26 @@ export function geminiModelSpec(
    * - **回退到 canonical**（旧形态：裸 id + 档位下拉）：按 `needsSuffix` 决定
    *   拼不拼 —— 这是上游各模型族的实测差异（见下方对照表）。
    */
-  const upstream = exact !== undefined
+  /**
+   * ⚠️⚠️ **`exact` 命中时仍要按 `needsEffortSuffix` 判断**（2026-11-15 真实缺陷）。
+   *
+   * 原逻辑：`exact !== undefined ? exact.id : ...` —— 假设「exact 命中的 id
+   * 本身已带档位后缀」（那是 2026-11-09「展开成 12 条」时代的形态）。
+   *
+   * 但 2026-11-14 用户要求**回退成「一族一条 + 档位下拉」**后，目录里的 id
+   * 变回了**裸名** `gemini-3.8-flash`，于是 `exact.id` 也是裸名 ⇒ 上游
+   * **404 `Requested entity was not found`**（实测：直连带后缀 200，裸名 404）。
+   *
+   * 症状极具误导性：网关把它当成「所有账号不可用（限流或额度耗尽）」，
+   * 而真实原因是**模型名拼错了**，与账号额度毫无关系。
+   *
+   * 正确判据：**看这个族需不需要后缀**（`needsEffortSuffix`），
+   * 而不是看 id 里是不是已经带了。两者解耦后：
+   * - 展开态（id=`claude-opus-5-5-high`，pinnedTier 存在）：`exact.id` 已完整 ⇒ 直接用作 upstream
+   * - 族态（id=`gemini-3.8-flash`，needsEffortSuffix=true）：拼 `-${tier}`
+   * - 只认裸名的族（`gemini-3-flash`，needsEffortSuffix=false）：用 canonical
+   */
+  const upstream = pinned !== undefined && exact !== undefined
     ? exact.id
     : needsSuffix ? `${canonical}-${tier}` : canonical
   return {
