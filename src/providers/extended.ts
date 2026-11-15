@@ -12,8 +12,8 @@ import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { resolve } from 'node:path'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
-import type { LlmAdapter } from '@deepseek-ai/dsh-llm'
-import { AccountPool } from '../../vendor/src/account-pool.js'
+import { LlmError, type LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { AccountPool, allAccountsRateLimitedForModel } from '../../vendor/src/account-pool.js'
 import { createGatewayContext, withStateDir, type GatewayContext } from '../core/context.js'
 import { GenericProviderBase } from './generic.js'
 import type {
@@ -847,11 +847,35 @@ export async function createGeminiProvider(
    */
   const projectCache = new Map<string, string>()
 
+  // ⚠️ thoughtSignature 缓存必须提供：否则带工具调用的会话从第二轮起必然 400
+  //    ("Function call is missing a thought_signature in functionCall parts")。
+  const { GeminiSigStore } = await import('../../vendor/src/gemini-sigstore.js')
+  const geminiSigStore = new GeminiSigStore(
+    resolve(dataDir, 'gemini-sigs.json'),
+    { warn: (message: string) => gateway.logger.warn(message) },
+  )
+
   const adapter = new GeminiAdapter({
     credentialRef: credentialRef(GEMINI.defaultCredentialRef),
+    sigStore: geminiSigStore as never,
     resolveCredential: async (modelId?: string) => {
       const available = await pool.getAvailableAccount('gemini', modelId ?? '')
       if (available) return available.credential as never
+      // ⚠️ 全部启用账号都在限流冷却期时，不能回落返回 undefined 触发
+      //    `gemini: no usable credential; log in first`（502），应明确报 429 QUOTA_EXCEEDED。
+      const enabled = pool.listAccountsByProvider('gemini').filter((a) => a.enabled)
+      const rateLimited = allAccountsRateLimitedForModel(enabled, modelId ?? '')
+      if (rateLimited !== undefined) {
+        const retryAfterMs = Math.max(1_000, rateLimited.resetAtMs - Date.now())
+        const resetSec = Math.ceil(retryAfterMs / 1_000)
+        const resetAtText = new Date(rateLimited.resetAtMs).toISOString()
+        const targetModel = modelId !== undefined && modelId.length > 0 ? modelId : GEMINI.id
+        throw new LlmError(
+          `gemini: 模型 ${targetModel} 的全部 ${rateLimited.accountCount} 个账号均处于限流冷却中（预计 ${resetSec} 秒后 / ${resetAtText} 重置，无需重新登录）`,
+          'QUOTA_EXCEEDED',
+          { status: 429, providerRetryAfterMs: retryAfterMs },
+        )
+      }
       const raw = gateway.credentials.get(GEMINI.defaultCredentialRef)
       try { return raw === undefined ? undefined : JSON.parse(raw) } catch { return undefined }
     },

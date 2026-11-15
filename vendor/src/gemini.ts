@@ -630,11 +630,20 @@ export function sanitizeGeminiSchema(schema: Record<string, unknown>): Record<st
 
     if (key === 'items') {
       if (Array.isArray(value)) {
-        out.items = value
+        // Google Schema proto 的 `items` 是单个 Schema 字段（non-repeating），
+        // 传入 JSON Schema tuple 数组会被上游直接 400 拒绝（cannot start list）。
+        const cleaned = value
           .filter((item): item is Record<string, unknown> => (
             typeof item === 'object' && item !== null && !Array.isArray(item)
           ))
           .map((item) => sanitizeGeminiSchema(item))
+        if (cleaned.length === 0) {
+          out.items = { type: 'string' }
+        } else if (cleaned.length === 1) {
+          out.items = cleaned[0]
+        } else {
+          out.items = { anyOf: cleaned }
+        }
         continue
       }
       if (typeof value === 'object' && value !== null) {

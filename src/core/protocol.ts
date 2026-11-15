@@ -41,6 +41,10 @@ import {
   rewriteTencentContentFingerprints,
   isTencentContentFingerprintProvider as isTencentProvider,
 } from '../../vendor/src/openai-gateway/tencent-fingerprint.js'
+import {
+  rewriteGeminiContentFingerprints,
+  isGeminiContentFingerprintProvider as isGeminiFingerprintProvider,
+} from './gemini-fingerprint.js'
 
 // ─────────────────────────── OpenAI 请求/响应类型 ───────────────────────────
 
@@ -263,6 +267,15 @@ export function toGenerateOptions(
       if (message.role !== 'assistant') continue
       rewriteAssistantTextFingerprints(message, context.provider)
     }
+  }
+  // ── Gemini（Cloud Code Assist）渠道：改写 systemInstruction 风控指纹 ──
+  //
+  // ⚠️ 实测结论（ZCode / OpenCode 经网关调用时返回 429 RESOURCE_EXHAUSTED，
+  //    而同账号同工具 DSH 直连 HTTP 200）：上游会检测 `systemInstruction` 中的
+  //    第三方客户端身份句/安全模版句并返回假限流 429；同一句话放在 user /
+  //    assistant 消息中不触发，故仅改写 `options.system`。
+  if (isGeminiFingerprintProvider(context.provider) && options.system !== undefined) {
+    options.system = rewriteGeminiContentFingerprints(options.system)
   }
   if (typeof request.reasoning_effort === 'string' && request.reasoning_effort.length > 0) {
     options.reasoningEffort = request.reasoning_effort as GenerateOptions['reasoningEffort']
