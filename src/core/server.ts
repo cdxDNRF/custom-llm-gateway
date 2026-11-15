@@ -1276,10 +1276,35 @@ export class OverviewServer {
 
   private async aggregateChat(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const startedAt = Date.now()
+    /**
+     * **[diag] 入站请求日志**（临时，定位 ZCode 请求是否真的到达网关）。
+     *
+     * 正常成功的请求原先**完全不落日志**，导致「用户报错但日志空白」时
+     * 无法区分「请求没到」和「请求到了但成功」。
+     */
+    {
+      const ua = String(request.headers['user-agent'] ?? '')
+      console.error(`[diag][inbound] ${new Date().toISOString()} chat 请求到达 · ua=${ua.slice(0, 60)}`)
+    }
     let body: OpenAiChatRequest
+    /** [diag] 记录请求体摘要（模型名、消息数、是否有 tools）。 */
     try {
-      body = JSON.parse(await readBody(request)) as OpenAiChatRequest
+      const rawBody = await readBody(request)
+      const parsed = JSON.parse(rawBody) as Record<string, unknown>
+      const msgs = Array.isArray(parsed.messages) ? parsed.messages.length : 0
+      console.error(
+        `[diag][inbound] model=${String(parsed.model)} messages=${msgs} `
+        + `tools=${Array.isArray(parsed.tools) ? parsed.tools.length : 0} `
+        + `stream=${String(parsed.stream)} max_tokens=${String(parsed.max_tokens ?? parsed.max_completion_tokens ?? '-')}`,
+      )
+      /** [diag] 完整字段清单（排除 messages/tools 的大内容）。 */
+      const keys = Object.keys(parsed).filter((k) => k !== 'messages' && k !== 'tools')
+      const small: Record<string, unknown> = {}
+      for (const k of keys) small[k] = parsed[k]
+      console.error(`[diag][inbound] 全部字段: ${JSON.stringify(small).slice(0, 600)}`)
+      body = parsed as OpenAiChatRequest
     } catch (error) {
+      console.error(`[diag][inbound] 请求体解析失败: ${String(error)}`)
       sendJson(response, 400, { error: { message: `请求体不是合法 JSON：${String(error)}` } })
       return
     }
@@ -1437,6 +1462,7 @@ export class OverviewServer {
     try {
       firstFrame = await sseFrames.next()
     } catch (error) {
+      console.error(`[diag][preframe-error] ${new Date().toISOString()} ${String(error).slice(0, 300)}`)
       // 首帧前就失败 ⇒ 用真实状态码回普通 JSON（不是 SSE）
       sendOpenAiError(response, error)
       this.recordUsage({
@@ -1468,6 +1494,7 @@ export class OverviewServer {
         ok: true, tap, startedAt,
       })
     } catch (error) {
+      console.error(`[diag][stream-error] ${new Date().toISOString()} ${String(error).slice(0, 300)}`)
       /**
        * **真正的中途断流**（200 已发，无法再改状态码）。
        *

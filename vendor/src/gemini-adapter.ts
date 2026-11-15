@@ -303,19 +303,6 @@ export interface GeminiAdapterOptions {
   logger?: { warn(message: string): void }
   /** 产品配置；默认 {@link GEMINI}。 */
   product?: GeminiProduct
-  /**
-   * **动态模型表**（本仓库扩展，2026-10-15；2026-10-24 适配上游共享骨架）。
-   *
-   * 缺省时退回静态表 `geminiFallbackEntries()`（上游只登记 1 个模型）。
-   * 接线侧传入远端拉取的结果（`fetchAvailableModels`）即可暴露账号**真正可用**
-   * 的全部模型（实测 15 个，含 Claude 系列）。
-   *
-   * ⚠️ **必须同步返回数组**（同 `listAllModels` 的契约）：写成 `async` 会让
-   *    `[...all]` / `all.map` 抛 `TypeError: all is not iterable`。
-   * ⚠️ 返回空数组时**退回静态表**而不是暴露空目录 —— 否则一次拉取失败会让用户
-   *    看到「一个模型都没有」。
-   */
-  modelsProvider?: () => readonly GeminiModelEntry[]
 }
 
 /** Gemini（Cloud Code Assist）模型适配器。 */
@@ -356,9 +343,6 @@ export class GeminiAdapter extends LlmAdapter {
    * 「表被改过但进程还拿着旧值」这一种故障。
    */
   private loadModels(): readonly GeminiModelEntry[] {
-    // ⚠️ 动态表优先；为空则回退静态表（拉取失败不该让目录变空）。
-    const dynamic = this.options.modelsProvider?.()
-    if (dynamic !== undefined && dynamic.length > 0) return dynamic
     return geminiFallbackEntries()
   }
 
@@ -372,25 +356,8 @@ export class GeminiAdapter extends LlmAdapter {
    * ⚠️ **2026-10-08 Task 7b**：该同步契约（连同上面这条缺陷史）已在
    * `src/model-catalog.ts` 的 `syncCatalog` 上统一持有；此处只剩委托。
    */
-  listAllModels(): readonly { id: string; name: string; effortOptions?: readonly string[] }[] {
-    /**
-     * ⚠️⚠️ **必须补上 `effortOptions`**（2026-11-14 回退档位展开时发现）。
-     *
-     * `this.catalog.listAllModels()` 走的是共享骨架（`model-catalog.ts`），
-     * 那里只透传 id/name/isFree，把档位信息丢掉了 ⇒ 模型列表没有档位下拉。
-     *
-     * 这里按 id 从**本家静态/动态条目**补回来（本家目录里 `effortOptions`
-     * 是权威来源，见 `geminiModelEntry` 的构造）。
-     */
-    const withEffort = new Map(
-      this.loadModels().map((entry) => [entry.id, entry.effortOptions] as const),
-    )
-    return this.catalog.listAllModels().map((model) => {
-      const effortOptions = withEffort.get(model.id)
-      return effortOptions === undefined || effortOptions.length === 0
-        ? model
-        : { ...model, effortOptions }
-    })
+  listAllModels(): readonly { id: string; name: string }[] {
+    return this.catalog.listAllModels()
   }
 
   /**
@@ -549,20 +516,7 @@ export class GeminiAdapter extends LlmAdapter {
     // ⚠️ 限流标记 / `account.test` 探测链路传来的是**带档位的名字**
     // （写标记用请求原始 id），先归一化再查表 —— 否则「测一下被限流的
     // 档位」会被误拒（探测功能回归）。
-    /**
-     * ⚠️ **先按完整 id 查，再回退 canonical**（本仓库扩展，2026-11-09）。
-     *
-     * 目录里有「档位写进模型名」的条目（`claude-opus-5-5-high`），它们的 id
-     * **本身就是带后缀的完整名**；而 `geminiCanonicalModelId` 会把 `-high` 剥掉
-     * ⇒ 只按 canonical 查会**永远找不到**这些条目（症状：用户选
-     * `claude-opus-5-5-high` 直接被判「不在目录中」）。
-     *
-     * 回退保留是为了兼容旧形态（限流标记 / 探测链路传来的是带档位的
-     * `gemini-3.8-flash-high`，而表里存的是裸 id）。
-     */
-    const allModels = this.loadModels()
-    const entry = allModels.find((item) => item.id === options.model)
-      ?? allModels.find((item) => item.id === geminiCanonicalModelId(options.model))
+    const entry = this.loadModels().find((item) => item.id === geminiCanonicalModelId(options.model))
     if (entry === undefined) {
       throw new LlmError(
         `gemini: 模型 "${options.model}" 不在本 provider 目录中（仅支持 ${GEMINI_UPSTREAM_FLASH}）`,
@@ -591,19 +545,7 @@ export class GeminiAdapter extends LlmAdapter {
       && declared?.efforts.some((item) => String(item.id) === requested) === true
       ? requested
       : undefined
-    // ⚠️ 传入**当前动态表的 id 集合**：缺省时 `geminiModelSpec` 会退化为
-    //    「只允许 gemini-3.8-flash」，多模型就永远通不过门控。
-    const spec = geminiModelSpec(
-      options.model,
-      effort,
-      this.loadModels().map((entry) => ({
-        id: entry.id,
-        needsEffortSuffix: entry.needsEffortSuffix,
-        // ⚠️ 传 `pinnedTier`（本仓库扩展）：档位写进模型名的条目必须
-        //    恒跑自己那一档，不能被 DSH 的档位下拉覆盖。
-        pinnedTier: entry.pinnedTier,
-      })),
-    )
+    const spec = geminiModelSpec(options.model, effort)
 
     /**
      * 会话自动命名（`purpose: 'session-title'`）的思考与预算决策（issue IKKVDH）。

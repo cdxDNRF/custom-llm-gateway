@@ -81,10 +81,14 @@ node -e '
     ["92dd6ef Claude 反馈句",   "vendor/src/openai-gateway/tencent-fingerprint.ts", "To give feedback, users should report the issue at"],
     ["757ed70 DSH 身份句",      "vendor/src/openai-gateway/tencent-fingerprint.ts", "You are an AI agent powered by DeepSeek Harness"],
     ["92dd6ef DSH Web 面",      "vendor/src/openai-gateway/tencent-fingerprint.ts", "whose URL the runtime context names"],
-    // gemini 动态目录三处（上游至今仍是单模型静态表）
-    ["c4bcbf1 modelsProvider",  "vendor/src/gemini-adapter.ts", "modelsProvider?:"],
-    ["c4bcbf1 allowedModels",   "vendor/src/gemini.ts",         "allowedModels?:"],
-    ["c4bcbf1 预算抬升",        "vendor/src/gemini-messages.ts", "needsHeadroom"],
+    // ⚠️ 2026-11-15：gemini 的「动态目录三处」（modelsProvider / allowedModels /
+    //    needsHeadroom）已**故意回退**——那套方案会周期探测、烧配额并自打限流。
+    //    现在 vendor 与上游逐字一致，不再需要这三项守卫。
+    //
+    // 取而代之：**工具 schema 的 `array.items` 补全**。上游 Gemini 对工具 schema
+    // 校验严格，`{type:'array'}` 不带 `items` 会 400（ZCode/OpenCode 的
+    // `constraints` 参数就是这样）。这条是本机必保的修复。
+    ["array items 补全",        "vendor/src/gemini.ts",         "out.items ="],
     // 原生搜索的几处接线（这些在 src/ 里，rsync 不碰 vendor 之外的，但仍登记防手滑）
     ["2287eb7 工具名排除",      "src/core/native-search.ts", "toolsearch"],
     ["6346c26 服务端搜索工具",  "src/core/anthropic.ts",     "web_search"],

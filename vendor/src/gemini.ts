@@ -448,22 +448,6 @@ export interface GeminiModelEntry {
   readonly supportsImage: boolean
   readonly effortOptions?: readonly string[]
   readonly defaultEffort?: string
-  /**
-   * **该模型族是否必须带档位后缀**（本仓库扩展，见 `geminiModelSpec`）。
-   *
-   * ⚠️ 上游对 `gemini-3.8-flash` / `claude-opus-5-5` 这些族**只认带后缀的名字**
-   * （裸名 404），对 `gemini-3-flash` / `gemini-2.5-*` 则只认裸名。
-   * 由探测阶段实测写回，`geminiModelSpec` 据此决定要不要拼 `-${tier}`。
-   */
-  readonly needsEffortSuffix?: boolean
-  /**
-   * **固定档位**（本仓库扩展）：非空时忽略外部 `effort`，恒用该档。
-   *
-   * 用于「档位已写进模型名」的条目（历史上展开成 12 条时的形态）。
-   * 现在目录回退成「一族一条 + 档位下拉」，该字段通常为 undefined，
-   * 但适配器仍需读取（旧缓存兼容）。
-   */
-  readonly pinnedTier?: 'low' | 'medium' | 'high'
 }
 
 /**
@@ -550,105 +534,19 @@ export function geminiCanonicalModelId(modelId: string): string {
  * **加第二个模型时必须先用 `modelId` 选 upstream** —— 否则表里两个模型会撞车
  * （用户选 A、实际跑 B），症状与上述宽容完全相同。
  */
-export function geminiModelSpec(
-  modelId: string,
-  effort?: string,
-  /**
-   * **本仓库扩展（2026-10-15，2026-10-24 适配共享骨架）**：允许的模型 id 集合。
-   *
-   * 缺省时退化为「只允许 `gemini-3.8-flash`」—— 与改动前逐字节一致，
-   * 故既有调用方零行为变化。
-   *
-   * 接线侧把远端目录（`fetchAvailableModels`）的 id 集合传进来，即可支持
-   * 账号真正可用的全部模型（实测 15 个，含 Claude 系列）。
-   */
-  allowedModels?: readonly {
-    id: string
-    needsEffortSuffix?: boolean
-    /** **固定档位**（本仓库扩展）：非空时忽略 `effort`，恒用该档。 */
-    pinnedTier?: 'low' | 'medium' | 'high'
-  }[],
-): GeminiModelSpec {
-  const allowed = allowedModels === undefined || allowedModels.length === 0
-    ? [{ id: GEMINI_UPSTREAM_FLASH, needsEffortSuffix: true }]
-    : allowedModels
-  /**
-   * ⚠️⚠️ **先按完整 id 命中，再退回 canonical**（本仓库扩展，2026-11-09）。
-   *
-   * 目录里有「档位写进模型名」的条目（`claude-opus-5-5-high`），它们的 id
-   * **本身就带后缀**；而 `geminiCanonicalModelId` 会把 `-high` 剥掉
-   * ⇒ 只按 canonical 校验会**永远判不在目录中**。
-   *
-   * 这个坑实际踩过：目录层（`expandTiers`）已正确产出 12 条、`loadModels()`
-   * 也返回 18 条，但请求仍报「不在目录中」—— 因为校验用的是剥掉后缀的
-   * canonical，与表里的完整 id 对不上。**查表与校验必须用同一套 id 规则。**
-   */
-  const exact = allowed.find((m) => m.id === modelId)
-  const canonical = exact?.id ?? geminiCanonicalModelId(modelId)
-  const allowedIds = allowed.map((m) => m.id)
-  if (!allowedIds.includes(canonical)) {
+export function geminiModelSpec(modelId: string, effort?: string): GeminiModelSpec {
+  if (geminiCanonicalModelId(modelId) !== GEMINI_UPSTREAM_FLASH) {
     throw new LlmError(
-      `gemini: 模型 "${modelId}" 不在本 provider 目录中（当前可用：${allowedIds.join(', ')}）`,
+      `gemini: 模型 "${modelId}" 不在本 provider 目录中（仅支持 ${GEMINI_UPSTREAM_FLASH}）`,
       'INVALID_REQUEST',
       // ⚠️ `status` 只落在 `LlmError.failure`（不是顶层属性），且网关的
       // `failureToOpenAiError` 两处都要读 —— 见 `openai-gateway/stream.ts`。
       { status: 404 },
     )
   }
-  /**
-   * **固定档位优先于外部 effort**（本仓库扩展，2026-11-09）。
-   *
-   * 用于「档位写进模型名」的目录条目（`claude-opus-5-5-high` 等）：
-   * 用户选哪个名字就必须跑哪一档。否则会与 DSH 的档位下拉相互矛盾
-   * （选了 `-high` 的模型、下拉又停在 low ⇒ 到底跑哪个无法解释）。
-   *
-   * ⚠️ 实测依据（本机 2026-11-09）：档位**只**由上游名后缀决定，
-   * `thinkingBudget` 与它解耦 —— `claude-opus-5-5-high` 配低 budget 仍 200。
-   */
-  const pinned = exact?.pinnedTier
-  const tier = pinned ?? geminiEffortToTier(effort)
-  // ⚠️ **upstream 必须用本模型的裸名**（不是恒为 GEMINI_UPSTREAM_FLASH）——
-  //    否则表里多个模型会撞车：用户选 A、实际跑 B，且没有任何征兆。
-  //
-  // ⚠️⚠️ **档位后缀按模型族决定，不能统一拼**（实测对照表见
-  //    `GeminiCatalogModel.needsEffortSuffix` 的注释）：
-  //    `gemini-3.8-flash` / `gpt-oss-120b` **必须**带后缀；
-  //    `claude-sonnet-4-6` / `gemini-3-flash` / `gemini-2.5-flash` 用**裸名**。
-  //    统一拼接会让后者全部 404（实测把 11 个可用模型误判成不可用）。
-  const needsSuffix = (exact ?? allowed.find((m) => m.id === canonical))?.needsEffortSuffix !== false
-  /**
-   * ⚠️⚠️ **upstream 名的拼法分两种情形**（本仓库扩展，2026-11-09）：
-   *
-   * - **`exact` 命中**（档位已写进模型名，如 `claude-opus-5-5-high`）：
-   *   `exact.id` **本身就是完整的上游名** ⇒ 直接用，不再拼后缀。
-   *   拼了会得到 `claude-opus-5-5-high-high`（实测 404）。
-   * - **回退到 canonical**（旧形态：裸 id + 档位下拉）：按 `needsSuffix` 决定
-   *   拼不拼 —— 这是上游各模型族的实测差异（见下方对照表）。
-   */
-  /**
-   * ⚠️⚠️ **`exact` 命中时仍要按 `needsEffortSuffix` 判断**（2026-11-15 真实缺陷）。
-   *
-   * 原逻辑：`exact !== undefined ? exact.id : ...` —— 假设「exact 命中的 id
-   * 本身已带档位后缀」（那是 2026-11-09「展开成 12 条」时代的形态）。
-   *
-   * 但 2026-11-14 用户要求**回退成「一族一条 + 档位下拉」**后，目录里的 id
-   * 变回了**裸名** `gemini-3.8-flash`，于是 `exact.id` 也是裸名 ⇒ 上游
-   * **404 `Requested entity was not found`**（实测：直连带后缀 200，裸名 404）。
-   *
-   * 症状极具误导性：网关把它当成「所有账号不可用（限流或额度耗尽）」，
-   * 而真实原因是**模型名拼错了**，与账号额度毫无关系。
-   *
-   * 正确判据：**看这个族需不需要后缀**（`needsEffortSuffix`），
-   * 而不是看 id 里是不是已经带了。两者解耦后：
-   * - 展开态（id=`claude-opus-5-5-high`，pinnedTier 存在）：`exact.id` 已完整 ⇒ 直接用作 upstream
-   * - 族态（id=`gemini-3.8-flash`，needsEffortSuffix=true）：拼 `-${tier}`
-   * - 只认裸名的族（`gemini-3-flash`，needsEffortSuffix=false）：用 canonical
-   */
-  const upstream = pinned !== undefined && exact !== undefined
-    ? exact.id
-    : needsSuffix ? `${canonical}-${tier}` : canonical
+  const tier = geminiEffortToTier(effort)
   return {
-    upstream,
+    upstream: `${GEMINI_UPSTREAM_FLASH}-${tier}`,
     tier,
     thinkingBudget: geminiThinkingBudget(tier),
     includeThoughts: true,
@@ -778,6 +676,26 @@ export function sanitizeGeminiSchema(schema: Record<string, unknown>): Record<st
     }
 
     out[key] = value
+  }
+  /**
+   * ⚠️⚠️ **`type: 'array'` 必须带 `items`，否则上游 400**（2026-11-15 实测）。
+   *
+   * 上游错误原文：
+   * ```
+   * GenerateContentRequest.tools[0].function_declarations[40]
+   *   .parameters.properties[constraints].items: missing field.
+   * ```
+   *
+   * Gemini 对工具 schema 的校验比 OpenAI **严格得多**：JSON Schema 允许
+   * `{type:'array'}` 不带 `items`，而 Gemini 直接判 400 `INVALID_ARGUMENT`。
+   * 而客户端的工具定义（ZCode / OpenCode 的 `constraints` 参数）经常省掉它
+   * —— 在 OpenAI 那边它是可选的。
+   *
+   * ⇒ 这里主动补一个宽松的 `items`（`{type:'string'}`）：总比整个请求 400 好。
+   * 客户端给了 `items` 就保持原样（上面的 `key === 'items'` 分支已处理）。
+   */
+  if (out.type === 'array' && out.items === undefined) {
+    out.items = { type: 'string' }
   }
   return out
 }

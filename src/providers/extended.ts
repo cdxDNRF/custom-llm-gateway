@@ -11,7 +11,6 @@
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { resolve } from 'node:path'
-import type { GeminiCatalogModel } from '../core/gemini-catalog.js'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { AccountPool } from '../../vendor/src/account-pool.js'
@@ -848,99 +847,8 @@ export async function createGeminiProvider(
    */
   const projectCache = new Map<string, string>()
 
-  /**
-   * **动态模型目录**（2026-10-15）。
-   *
-   * 上游静态表只有 1 个模型（`gemini-3.8-flash`），而实测账号真正可用 15 个
-   * （含 `claude-sonnet-4-6` / `claude-opus-4-6-thinking`，经 Google 网关转发）。
-   * 这里优先用落盘缓存；缓存缺失时适配器退回静态表，等用户点「重拉模型目录」
-   * 触发联网拉取 + 可用性探测。
-   *
-   * ⚠️ 必须**同步**可读（适配器的 `loadModels()` 是同步方法）⇒ 缓存读在
-   *    构造前做一次、存进闭包变量，而不是在回调里 await。
-   */
-  /**
-   * ⚠️⚠️ **模型表改为静态**（2026-11-15，对齐上游设计 + 用户要求）。
-   *
-   * ## 为什么放弃「动态拉取 + 逐模型探测」
-   *
-   * 原实现：每 30 分钟调 `fetchAvailableModels` 拉 12 个族，再**逐个真实推理**
-   * 探测可用性（每个族最多 2 次请求 ⇒ 一轮 24 次调用）。
-   *
-   * 代价（实际造成故障）：
-   * - **烧配额**：探测走的是同一个账号，24 次真实推理白白消耗额度
-   * - **触发上游限流**：探测自己会把账号打进 429 冷却，用户随后正常调用
-   *   就收到「所有账号均不可用（限流或额度耗尽）」—— 与本轮报障完全吻合
-   * - **目录内容反复摇摆**：429/503 会被判成「暂时不可用」，导致模型列表
-   *   在 12 条 / 4 条 / 3 条之间跳动，用户无所适从
-   *
-   * 上游 `src/index.ts` 的注释写得很明确：
-   * 「模型表是**静态**的（用户拍板：不拉远端目录，Cloud Code 没有模型列表端点）」，
-   * 它只暴露 **1 条** `gemini-3.8-flash` + 4 档 `effortOptions` 下拉。
-   *
-   * ## 现在的行为
-   *
-   * - 目录 = `GEMINI_FALLBACK_MODELS`（1 条，带 `effortOptions` 下拉）
-   * - **不联网、不探测**（`fetchRemoteModels` 不再注入）
-   * - 「重拉模型目录」按钮对该渠道变成无操作（适配器没有远端来源）
-   *
-   * ⚠️ 这**不是功能退化**：Cloud Code 本来就没有「列出模型」的端点，
-   *    原来那 12 个族是硬拉 + 猜后缀拼出来的，稳定性远不如一个确定可用的模型
-   *    加四档下拉。
-   */
-  const catalogModels: readonly GeminiCatalogModel[] = (await import('../core/gemini-catalog.js'))
-    .staticGeminiCatalog()
-  gateway.logger.info(`Gemini 目录：静态表 ${catalogModels.length} 条（不拉远端、不探测）`)
-
-  /**
-   * ⚠️⚠️ **探测期的"先有鸡还是先有蛋"**（真实缺陷，2026-10-15，写完即被实测抓住）：
-   *
-   * `loadModels()` 是**同步**方法，它既决定「暴露哪些模型」也决定
-   * 「门控放行哪些模型」（`geminiModelSpec` 的 allowed 来自它）。
-   * 若只在拉取成功后才把新目录写进去，那么**探测阶段**门控拿到的还是旧表
-   * （首次运行时只有静态表的 1 个），于是 14 个候选**全部被自己的门控拒绝**：
-   *
-   *     Gemini 模型 claude-sonnet-4-6 探测失败，已剔除:
-   *       gemini: 模型 "claude-sonnet-4-6" 不在本 provider 目录中（仅支持 gemini-3.8-flash）
-   *     → Gemini 目录已更新：1 个可用模型（候选 14 个）
-   *
-   * 修法：把目录做成**可变引用**，探测前先写入候选全集（放行门控），
-   * 探测后再收窄为实测可用的集合。
-   */
-  /**
-   * ⚠️⚠️ **`thoughtSignature` 缓存必须提供**（真实缺陷，2026-10-15，用户报障）。
-   *
-   * **症状**：带工具的会话第二轮起必然 400 ——
-   * ```
-   * Function call is missing a thought_signature in functionCall parts.
-   * This is required for tools to work correctly …
-   * Additional data, function call `default_api:skill`, position 6.
-   * ```
-   *
-   * **根因**：适配器的注释写明「未提供 `sigStore` 则**每轮都不带签名**」，
-   * 而我们的接线**从来没传过它**（上游插件用 `createGeminiSigStore(ctx)` 建，
-   * 我们的网关没有 DSH 的 `ctx.jetHubHome`，故直接 `new` 即可）。
-   *
-   * 上游对思考型模型校验 `functionCall` 上的签名：响应里带的签名要按
-   * 「工具名 + 规范化参数」记下来，下一轮回传历史时按同一个键回填。
-   * 没有缓存 ⇒ 第二轮的历史 functionCall 缺签名 ⇒ 400。
-   *
-   * ⚠️ 落盘路径用**网关自己的数据目录**（`<dataDir>/gemini-sigs.json`），
-   *    不用 `resolveJetHubHome`（那是 DSH home，网关没有）。
-   *    落盘的意义：进程重启后签名不丢，否则长任务跨重启仍会 400。
-   */
-  const geminiSigStore = new (await import('../../vendor/src/gemini-sigstore.js')).GeminiSigStore(
-    resolve(dataDir, 'gemini-sigs.json'),
-    { warn: (message: string) => gateway.logger.warn(message) },
-  )
-
   const adapter = new GeminiAdapter({
     credentialRef: credentialRef(GEMINI.defaultCredentialRef),
-    // ⚠️ 工具调用的签名缓存（缺它 = 带工具的第二轮必然 400，见上）。
-    sigStore: geminiSigStore as never,
-    // ⚠️ 始终注入（即使是空数组也没关系）：探测期需要它作为可变的放行名单。
-    //    为空时 `geminiModelSpec` 会退回「只允许静态表模型」的旧行为。
-    modelsProvider: () => catalogModels,
     resolveCredential: async (modelId?: string) => {
       const available = await pool.getAvailableAccount('gemini', modelId ?? '')
       if (available) return available.credential as never
@@ -963,12 +871,7 @@ export async function createGeminiProvider(
 
   return new GenericImpl({
     id: 'gemini',
-    /**
-     * ⚠️ 与 `catalog.ts` 的名字**必须一致**（2026-11-14 订正为 Code Assist）。
-     * 这里曾写 `Gemini (Google)`，与 catalog 的 `Gemini Code Assist` 冲突 ——
-     * 运行时用这个名字，所以只改 catalog 不会生效。
-     */
-    displayName: 'Gemini Code Assist',
+    displayName: 'Gemini (Google)',
     capabilities: {
       login: true, dailyCheckin: false, balance: true,
       permanentLock: false, multiAccount: true, refresh: true,
@@ -1027,38 +930,6 @@ export async function createGeminiProvider(
     },
 
     /**
-     * 「重拉模型目录」：从上游 `fetchAvailableModels` 拉取 + **逐个探测可用性**。
-     *
-     * ⚠️ 为什么必须探测：上游对**已下线的模型**返回 **HTTP 200**，正文是一句
-     *    `"… is no longer available …"`。只看状态码会把 3 个废弃模型
-     *    （实测 `gemini-3-flash-agent` / `gemini-3.5-flash-low` /
-     *     `gemini-3.5-flash-extra-low`）当可用暴露出去，用户选中才发现拿不到答案。
-     *
-     * ⚠️ 探测成本：每个候选一次真实推理（约 1–3s），19 个候选约 20–60s。
-     *    故结果**落盘缓存**，只在用户显式点「重拉」时才跑。
-     */
-    /**
-     * **「重拉模型目录」在本渠道是空操作**（2026-11-15 改为静态表）。
-     *
-     * 原实现会拉 `fetchAvailableModels`（12 个族）再**逐个真实推理探测**，
-     * 一轮 24 次调用。代价是烧配额 + 把账号打上限流冷却，用户随后正常调用
-     * 就收到「所有账号均不可用（限流或额度耗尽）」—— 这正是本轮报障的原因。
-     *
-     * 上游 `src/index.ts` 的设计也是静态表（注释原文：「模型表是**静态**的
-     * （用户拍板：不拉远端目录，Cloud Code 没有模型列表端点）」），
-     * 只暴露 1 条主模型 + 4 档 `effortOptions` 下拉。
-     *
-     * ⇒ 保留按钮（前端一致），但**不再联网**。返回当前条数即可。
-     */
-    refreshModelsImpl: async () => {
-      gateway.logger.info(
-        `Gemini 模型表是静态的（${catalogModels.length} 条），无需重拉 —— `
-        + 'Cloud Code 没有模型列表端点；改档位请用模型上的思考强度下拉',
-      )
-      return { count: catalogModels.length }
-    },
-
-    /**
      * 额度读数：与 DSH 插件面板同口径（**两个配额窗口 + 账号规格**）。
      *
      * ## 为什么不能用通用的 `sumBalances`
@@ -1092,38 +963,12 @@ export async function createGeminiProvider(
           //    `{ balance: null, error: '尚未授权 Google 账号' }`。
           const result = await fetchGeminiCreditBalance(credential as never, GEMINI)
           got = true
-          if (result.balance === null && (result.groups === undefined || result.groups.length === 0)) {
+          if (result.balance === null) {
             // 未授权/查不到：如实记一条（不静默跳过，否则用户只看到"无数据"）。
             items.push({ name: `${account.nickname}：${result.error ?? '查不到额度'}`, remain: 0, note: true })
             continue
           }
-          /**
-           * **按配额池逐条输出**（2026-11-09，用户要求）。
-           *
-           * 上游对 Pro 账号返回多个 group（实测：`Gemini Models` 与
-           * `Claude and GPT models`），而 `result.balance.packages` **只含
-           * Gemini 那两个桶** ⇒ Claude/GPT 池的余量完全看不到。
-           * 用户实测时 Gemini 池 97%、Claude 池 48%，只显示前者会让人
-           * 误以为额度充裕。
-           *
-           * 故优先用 `result.groups`（全量分组）；没有 groups 时才退回
-           * `balance.packages`（老响应/非 Pro 账号）。
-           */
-          if (result.groups !== undefined && result.groups.length > 0) {
-            for (const group of result.groups) {
-              for (const w of group.windows) {
-                items.push({
-                  name: `${account.nickname} · ${group.name} · ${w.window}`,
-                  remain: w.percent,
-                  // 重置时刻让用户知道「什么时候回血」（上游给的是绝对时间）。
-                  ...(Number.isNaN(Date.parse(w.resetTime)) ? {} : { expireAt: Date.parse(w.resetTime) }),
-                })
-              }
-            }
-          }
-          for (const pkg of result.groups !== undefined && result.groups.length > 0
-            ? []
-            : result.balance?.packages ?? []) {
+          for (const pkg of result.balance.packages ?? []) {
             // ⚠️ `CreditPackage` **没有 `expireAt`**（那是别的 provider 的字段名）：
             //    它的失效时间是 `deductionEndTime`（毫秒，实测才是"何时作废"的真相源
             //    —— `expiredTime` 只在包**真正失效后**才由服务端回填，见 credits.ts 长注释）。
@@ -1142,7 +987,7 @@ export async function createGeminiProvider(
             // 正是 DSH 面板"账号规格"那一栏的取值。
             items.push({ name: `${account.nickname} · 账号规格 ${result.tier.label}`, remain: 0, note: true })
           }
-          total += result.balance?.total ?? 0
+          total += result.balance.total
         } catch (error) {
           gateway.logger.warn(`账号 ${account.id} 额度查询失败:`, error)
         }
@@ -1156,6 +1001,7 @@ export async function createGeminiProvider(
     },
   })
 }
+
 
 // ─────────────────────────── OpenCode（Zen） ───────────────────────────
 

@@ -139,40 +139,17 @@ if [ -f "$MARVIS_FILE" ]; then
   echo "   ✓ marvis.ts 的 appid 已改为环境变量读取（无字面量）"
 fi
 
-# ④d 本地补丁（功能扩展，勿删）：
-# 上游的 Gemini 模型表**硬编码 1 个模型**（用户拍板"不拉远端目录"），
-# 而实测账号真正可用 15 个（含 claude-sonnet-4-6 / claude-opus-4-6-thinking）。
-# 我们加了两处**增量**改动让它支持动态目录：
-#   · gemini-adapter: 新增 `modelsProvider` 选项（缺省仍走静态表，零行为变化）；
-#     查表改为「先按完整 id、再回退 canonical」（档位写进模型名的条目需要）
-#   · gemini.ts:   `geminiModelSpec` 新增第三参 `allowedModels`
-#     （缺省退化为"只允许 gemini-3.8-flash"，与改动前逐字节一致）；
-#     支持 `pinnedTier`（固定档位，忽略外部 effort）
-#   · gemini-messages: `maxOutputTokens` 必须 > `thinkingBudget`（Claude 系硬要求）
-# 补丁以文件形式维护（改一处要动多行，sed 不适用）。
+# ④d （已移除，2026-11-15）：Gemini 动态模型目录补丁已废弃。
 #
-# ⚠️ 2026-11-09 新增「档位展开」相关改动（用户要求 12 个独立模型条目）：
-#    目录层 `src/core/gemini-catalog.ts::expandTiers` 把
-#    `claude-opus-5-5` → `-low`/`-medium`/`-high` 三条；vendor 侧配合三处：
-#    ① adapter 查表先按完整 id（否则带后缀的 id 永远查不到）
-#    ② `geminiModelSpec` 校验同样先按完整 id（否则判"不在目录中"）
-#    ③ `upstream` 在 exact 命中时直接用完整 id（否则拼成 `-high-high`）
-#    这三处是本轮实际踩坑后加的，缺任一都会让 12 个条目全部 502。
-PATCH_FILE="$HERE/vendor-patches/gemini-dynamic-models.patch"
-if [ -f "$PATCH_FILE" ]; then
-  if git -C "$HERE" apply --check "$PATCH_FILE" 2>/dev/null; then
-    git -C "$HERE" apply "$PATCH_FILE"
-    echo "   ✓ 已应用 Gemini 动态模型目录补丁"
-  elif git -C "$HERE" apply --check --reverse "$PATCH_FILE" 2>/dev/null; then
-    echo "   ✓ Gemini 动态模型目录补丁已在（无需重复应用）"
-  else
-    echo "   ⚠️ Gemini 补丁无法应用（上游可能已改这些文件）。" >&2
-    echo "      请手工核对 vendor/src/gemini{,-adapter}.ts 后更新：" >&2
-    echo "      vendor-patches/gemini-dynamic-models.patch" >&2
-    echo "      补丁若确实过时，用 git diff 重新生成。" >&2
-    exit 1  # ⚠️ 缺失该补丁 ⇒ gemini 只剩 1 个模型且多模型被门控拒绝
-  fi
-fi
+# 原补丁给 vendor 的 gemini.ts / gemini-adapter.ts / gemini-messages.ts
+# 加了 `modelsProvider` / `allowedModels` / `pinnedTier` 等扩展，用来支持
+# 「拉远端目录 + 逐模型探测 + 档位展开」。实测该方案会：
+#   · 每 30 分钟发起 24 次真实推理探测，烧账号配额
+#   · 把账号打上 429 限流冷却，导致用户正常调用报「所有账号均不可用」
+#   · 模型列表在 12 / 4 / 3 条之间反复跳动
+#
+# 现已完全回退到上游原始设计（静态模型表 + effortOptions 下拉），
+# vendor 不再需要任何 Gemini 补丁 —— 与上游逐字一致。
 
 # ④e Qoder 通用签名（`prepareRequest`）—— **2026-10-24 起不再是本地补丁**
 #
