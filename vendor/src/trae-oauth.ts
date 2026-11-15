@@ -61,6 +61,13 @@ export interface TraeLoginFlowResult {
   refreshable: boolean
 }
 
+/** `startTraeLoginFlow().submitManualCallback` 的结果。 */
+export interface ManualTraeCallbackSubmitResult {
+  ok: boolean
+  /** 失败时可直接展示给用户的原因。 */
+  message?: string
+}
+
 /**
  * 由 machineId + deviceId 派生稳定的 `login_trace_id`（hex16）。
  *
@@ -512,6 +519,49 @@ function listenOrReject(
   })
 }
 
+/** 回调服务器只绑回环地址（见 `listenWithFallback`）⇒ 手动提交也只接受回环 host。 */
+const TRAE_LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
+
+/**
+ * 手动粘贴文本里的 host（无 authority 的相对路径 / 裸 query 时返回 `undefined`）。
+ *
+ * `parseTraeCallbackDetailed` 对相对路径会补 `http://127.0.0.1` 再解析，
+ * 所以这里只关心「整条 URL」形态 —— 用于把「粘错了页面」提前判掉。
+ */
+function manualCallbackHostOf(text: string): string | undefined {
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) return undefined
+  try {
+    return new URL(text).hostname
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 把用户粘的文本归一成 `parseTraeCallbackDetailed` 能吃的形态。
+ *
+ * 四类输入（2026-11-13 PR #58 审计实测）：
+ * 1. 完整 URL（`http://127.0.0.1:50000/authorize?…`）⇒ 原样；
+ * 2. 相对路径（`/authorize?…`）⇒ 原样（解析器会补 `http://127.0.0.1`）；
+ * 3. 裸 query（`?refreshToken=…` / `refreshToken=…`）⇒ 补成 `/authorize?…`；
+ * 4. **无 scheme 的完整 URL（`127.0.0.1:50000/authorize?…`）⇒ 补 `http://`**。
+ *
+ * ⚠️ 第 4 类曾落进第 3 类 ⇒ 整条串被当成**参数名**
+ * （`/authorize?127.0.0.1:50000/authorize?refreshToken=…`）⇒ 解析器报
+ * 「回调未携带 refreshToken / userJwt.Token / code」。用户粘的明明是一条
+ * 合法链接，却被告知缺参数，且无法自行诊断 —— 本轮审计实测复现。
+ *
+ * ⚠️ 判据只看「`host:port` 形态的 authority + 可选路径/查询」，**不**用
+ * `^[^/?#]+:\d+` 那种宽口径：后者会把裸 query 里的 `code=123:456` 也当成
+ * authority（`code=123` + 端口 `456`），反而给出「你粘的是 code=123 的地址」。
+ */
+export function normalizeTraeManualCallbackText(text: string): string {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) return text
+  if (text.startsWith('/authorize')) return text
+  if (/^[A-Za-z0-9.\-\[\]:]+:\d+(?:[/?#]|$)/.test(text)) return `http://${text}`
+  return `/authorize?${text.replace(/^\?/, '')}`
+}
+
 /**
  * 启动回调服务器：优先用 `preferredPort`，被占用时回退到系统分配的随机端口。
  *
@@ -596,6 +646,8 @@ export async function startTraeLoginFlow(
   loginUrl: string
   result: Promise<TraeLoginFlowResult>
   close: () => Promise<void>
+  /** 手动提交回调链接（手机/另一台电脑完成授权后，把地址栏链接粘回来）。 */
+  submitManualCallback: (raw: unknown) => ManualTraeCallbackSubmitResult
 }> {
   const machineId = generateMachineId()
   const deviceId = generateDeviceId()
@@ -607,10 +659,30 @@ export async function startTraeLoginFlow(
   // ── 1. 先把结果 Promise 的拒绝通道与请求处理器挂好 ──
   let rejectResult: ((error: Error) => void) | undefined
   let loginUrl = ''
+  /**
+   * 本轮是否已被**手动提交**消费。浏览器回调那条腿不需要它（HTTP 请求天然
+   * 单次），但手动提交可以重复发生 —— 必须挡住第二次，否则同一个
+   * `refreshToken` 会被 ExchangeToken 轮换两次、第二次必然失败。
+   */
+  const settledRef = { settled: false }
+  /** resultPromise 的落定句柄（手动提交在 server.on('request') 之外也要能落定）。 */
+  const resolveRef: {
+    resolve: (value: TraeLoginFlowResult) => void
+    reject: (reason: unknown) => void
+  } = { resolve: () => {}, reject: () => {} }
   const resultPromise = new Promise<TraeLoginFlowResult>((resolve, reject) => {
+    resolveRef.resolve = resolve
+    resolveRef.reject = reject
     rejectResult = reject
     resultTimer = setTimeout(() => {
       server.close()
+      // ⚠️ 超时也要**落定「本轮已被消费」标志**：否则用户在超时之后粘回链接时
+      //    `settledRef.settled` 仍是 false ⇒ 会真的发一次 ExchangeToken
+      //    （refreshToken 轮换是**破坏性**的：第二次必失败），而 resolve 已被
+      //    丢弃 ⇒ 用户看到「提交成功」却永远等不到账号。
+      //    RPC 层的 `.finally` 会删条目兜底，但那条兜底依赖微任务时序，
+      //    不能当判据（PR #58 正向审计 P3）。
+      settledRef.settled = true
       reject(new Error('TRAE 登录超时'))
     }, TRAE_LOGIN_TIMEOUT_MS)
     // 不让登录超时定时器**独占事件循环**：它只是一个兜底窗口（默认 10 分钟），
@@ -692,6 +764,85 @@ export async function startTraeLoginFlow(
   const callbackUrl = `http://127.0.0.1:${actualPort}/authorize`
   loginUrl = buildTraeLoginURL(options.product, machineId, deviceId, callbackUrl)
 
+  /**
+   * 手动提交回调链接（手机 / 另一台电脑完成授权后，把地址栏整条链接粘回来）。
+   *
+   * ## 与 CodeArts 的关键差异（为什么这里没有端口/PKCE 约束）
+   *
+   * TRAE 回调**直传 token 材料**（`refreshToken` / `userJwt.Token`），不是
+   * OAuth 的 `?code=` 交换：交换请求（`exchangeTraeCallback`）只带
+   * `ClientID` + `RefreshToken`，**不带** `redirect_uri` ⇒ 链接里的端口
+   * 是否与本机监听端口一致**不影响**换取成败。
+   * `machineId` / `deviceId` 在登录时已生成并保留在本闭包里，手动提交与
+   * 浏览器回调走**同一个** `exchangeTraeCallback`（同一 session、同一落定通道）。
+   *
+   * ## 幂等与落定
+   *
+   * 复用 `resultPromise` 的 resolve/reject：本函数自己不另设落定标志，
+   * 而是把「是否已落定」交给 `settledRef`（resolve 只能成功一次，但**重复
+   * resolve 不报错**；真正的约束是「别把第二次提交的 exchange 也发出去」，
+   * 否则同一个 refreshToken 会被轮换两次、第二次必然失败）。
+   *
+   * ⚠️ 失败**返回可读文案而不抛**：RPC 层原样回给前端，用户输入错误
+   * 不该让宿主进程异常退出。解析复用 `parseTraeCallbackDetailed`
+   *（它已经给出两种失败的可读原因，包括「上游走了 PKCE 新流程」）。
+   */
+  const submitManualCallback = (raw: unknown): ManualTraeCallbackSubmitResult => {
+    if (typeof raw !== 'string' || raw.trim().length === 0) {
+      return {
+        ok: false,
+        message: '回调链接是空的。请把手机（或另一台电脑）浏览器地址栏里的整条链接复制过来粘贴。',
+      }
+    }
+    // 允许整条 URL / 相对路径 / 裸 query（四类形态见 normalizeTraeManualCallbackText）。
+    const text = raw.trim()
+    const normalized = normalizeTraeManualCallbackText(text)
+    // ⚠️ 回调服务器只绑 127.0.0.1（见 listenWithFallback 的注释），因此粘贴的
+    //    链接若指向别的 host，一定是「粘错了页面」（例如授权页地址）。这里给
+    //    明确原因，而不是一路走到 ExchangeToken 才报一句看不懂的失败。
+    const host = manualCallbackHostOf(normalized)
+    if (host !== undefined && !TRAE_LOOPBACK_HOSTS.has(host)) {
+      return {
+        ok: false,
+        message: '回调地址应当指向宿主本机（127.0.0.1 / localhost / [::1]）—— '
+          + `你粘的是 ${host} 的地址，多半是授权页而不是授权完成后的回调页。`
+          + '请在授权完成后复制浏览器地址栏里的那条链接。',
+      }
+    }
+    // ⚠️ parseTraeCallbackDetailed 只看 query 串；「127.0.0.1 拒绝连接」的
+    //    那一页地址栏里就是完整 URL，原样传入即可。
+    const parsed = parseTraeCallbackDetailed(normalized)
+    if (!parsed.ok) {
+      return { ok: false, message: `回调链接无法使用：${parsed.reason}` }
+    }
+    if (settledRef.settled) {
+      return {
+        ok: false,
+        message: '这轮登录已经结束了（成功或超时），这份回调未再使用。请重新点击「+ 新建账号」。',
+      }
+    }
+    settledRef.settled = true
+    // 与浏览器回调同一条换取路径：同一 session（machineId/deviceId）、
+    // 同一 product、同一 fetcher、同一 resultPromise。
+    void exchangeTraeCallback(parsed.info, { machineId, deviceId }, options.product, options.fetcher)
+      .then((credential) => {
+        if (resultTimer) clearTimeout(resultTimer)
+        server.close()
+        resolveRef.resolve({
+          access: JSON.stringify(credential),
+          expires: credentialExpiresAtMs(credential) ?? 0,
+          loginUrl,
+          refreshable: credential.refresh_token.length > 0,
+        })
+      })
+      .catch((error: unknown) => {
+        if (resultTimer) clearTimeout(resultTimer)
+        server.close()
+        resolveRef.reject(error instanceof Error ? error : new Error(String(error)))
+      })
+    return { ok: true }
+  }
+
   return {
     loginUrl,
     result: resultPromise,
@@ -702,6 +853,7 @@ export async function startTraeLoginFlow(
       if (resultTimer) clearTimeout(resultTimer)
       server.close(() => resolve())
     }),
+    submitManualCallback,
   }
 }
 

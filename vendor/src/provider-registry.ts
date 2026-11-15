@@ -839,11 +839,8 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     // ⚠️ **与 opencode 的关键差异**（别把两者当同一格）：opencode 的「余额」是
     // 本地派生的**通道可用性**（零网络）；魔搭是**云侧真读数**，走 `credits` 域的
     // `fetchBalanceDetailed`（三种失败的用户动作不同，故不用笼统的 `fetchBalance`）。
-    credits: { balance: true, dailyCheckin: false },
-    // ⚠️ 无签到：额度是**每日自动刷新**（每账号 250 魔粒、UTC+8 零点重置，
-    //    旗舰档每次扣 2），**没有「领取」动作、也没有签到 API**。
-    //    宿主侧 credits.claimAll 仍要显式回一句可读错误（见 jet-hub-rpc.ts），
-    //    否则自动签到会把它记成 **failed** 而不是 **inactive**。
+    // 魔粒由网页登录触发发放，渠道可单独退出全局自动签到。
+    credits: { balance: true, dailyCheckin: true },
     //
     // ⚠️⚠️ **登记 `rateLimit: false`（用户要求，2026-10-17）** —— 这**不是**能力缺失，
     //    是**产品取舍**，两者的区别必须留在注释里：
@@ -948,7 +945,11 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
      *
      * 原注释写的是「推理已通但 `channel: true` 会点燃 9 个 spec / 11 条派生登记，先补齐再翻」。
      * ⚠️⚠️ 但那是**流程理由，不是产品理由** —— 2026-10-22 对抗审计指出：
-     * `channel` 在**生产代码里零个读取点**（全仓普查，唯一消费者是 tests/），
+     * `channel` 在**生产代码里零个读取点**（全仓普查，唯一消费者是 tests/）——
+     * ⚠️ **2026-11-15 起不再成立**：`src/jet-hub-rpc.ts` 的 `noModelLeg`
+     * （`provider.setEnabled` 关闭方向）读 `descriptorOf(provider)?.channel === false`，
+     * 这是**第一个生产读取点**。新增「自报非模型渠道」的 provider 时，那一腿会决定
+     * 它能否在目录为空时被关闭 ⇒ 别再按「没人读 channel」来推断影响面。
      * 而 `false` 造成两个**用户可见**缺口：
      * - 它的模型**永不进聚合目录与轮换候选**（`AGGREGATE_CHANNELS` 缺它）；
      * - `credits-balance-self-heal.spec.ts` 用 `d.channel && d.credits.balance` 派生期望集合
@@ -1117,6 +1118,93 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     channel: true,
   },
 
+  {
+    // 豆包（Doubao，字节跳动，2026-10-29 接入签到结构）。
+    // ⚠️ 位置要求：排在 magicrew **之前** —— magicrew 有「倒数第二」的显式守卫
+    //   （用户明确指定它紧邻 aggregate），新渠道插在它前面才不破那条断言。
+    id: 'doubao',
+    label: '豆包 (字节)',
+    displayName: '豆包 (字节)',
+    logoClass: 'doubao',
+    // ⚠️ `dailyCheckin: true`（2026-11-03 **真机实测接通**）：`POST /alice/ug/campaign/landing/checkin`
+    //    返回 `checked_in:true, reward_amount:200, continuous_days:2, idempotent:true`。
+    //    签到带 `a_bogus` 签名（页面 `bdms.frontierSign` 生成）⇒ 走 CDP 页面会话，
+    //    实现在 `src/doubao-signin.ts` 的 `claimDoubaoDailyViaPage`。
+    // ⚠️⚠️ **`balance: true` 的语义是「本渠道进 credits 表」，不是「上游有余额」**
+    //   （2026-11-13 审计返工，PR #29 初版把两件事混成一件）：
+    //   这张表同时服务 `credits.claimAll`（签到）与 `credits.balances`（余额），
+    //   而 `credits-runtime-parity.spec.ts` 有两条硬不变式把「表里有哪些渠道」
+    //   绑在 `credits.balance === true` 上（`Object.keys(table) === 余额能力集`）。
+    //   豆包的**签到**必须走这张表（`claimDoubaoDailyCheckin`），故这里必须是 `true`。
+    //   ⚠️ 但上游**没有**积分余额概念（签到给的是「每日额度权益」，不是积分包；
+    //   `src/doubao-credits.ts:15-16` 逐字写明「无独立余额端点」）⇒ 余额那一腿
+    //   由 `credits.balances` 端点**短路成空列表**（见 `src/jet-hub-rpc.ts` 的
+    //   doubao 分支），绝不让一个注定为 `null` 的读数冒出去。
+    //   ⚠️ 为什么不能改 `false`：那会让 `createProviderCredits()` 少一条
+    //   ⇒ `credits.claimAll` 对豆包回 `unsupported provider: doubao` ⇒ 签到静默失效。
+    credits: { balance: true, dailyCheckin: true },
+    // ⚠️ **签到有代价 ⇒ 不进每日自动链**（2026-11-03，与 zcode captcha 同型）：
+    //    签到要带 `a_bogus` 签名，它由豆包页面上下文的 `bdms.frontierSign` 生成 ⇒
+    //    每次领取都要现场起一棵浏览器进程树（挂豆包 User Data）。默认开启的自动签到
+    //    等于「用户什么都没点、开 DSH 就起浏览器」—— 白耗资源。用户仍可**手动**签到
+    //   （面板点「一键领取积分」，那是有意行为）。
+    autoCheckinExcluded: true,
+    // ⚠️ `rateLimit: false` 必须显式写：本渠道当前没有适配器、不写
+    //    `modelRateLimits`、也不在 `probeById` 里 ⇒ 「重测 / 重置」点下去恒惰性
+    //   （与 magicrew / accio 旧格同因）。将来接推理链路时再翻正。
+    rateLimit: false,
+    // ⚠️ 不登记 accountTest / creditPackages / permanentLock / usesExpiryWindow
+    //    —— 全部省略 = false，与「上游未实测、不编造数据」的口径一致。
+    //
+    // ⚠️⚠️ **`channel: false`（与 codely 当年「UI 先行阶段」同型）**：签到已接通，
+    //    但本渠道**没有模型目录 / 适配器 / auth 服务**（纯签到渠道，无推理链路）。
+    //    `channel: true` 会点燃 `refresh-targets-derived.spec.ts` 的「channel ⇒ 必须有
+    //    modelAdapters 目录」守卫（报错「关闭 provider 后模型仍可选」），而 doubao 根本
+    //    没有目录可关。`credits` 的两个判据都独立于 `channel`：`dailyCheckin: true`
+    //    让签到入口照常出现（`checkinProviders()` 按 `supportsDailyCheckin` 过滤），
+    //    `balance: true` 让豆包进 credits 表（签到的 `claim` 走同一张表；余额那一腿
+    //    由端点短路成空列表，见上方 `credits` 那条）。
+    //    将来接推理链路（目录/适配器/auth）时把本行翻 `true` 并补齐派生登记。
+    channel: false,
+  },
+
+  {
+    // 腾讯 Marvis（2026-11-09 接入）。
+    //
+    // ## 为什么只有一条模型
+    // 上游**没有模型目录端点**（累计试过 10 条候选路径，全 404 / 400），模型列表
+    // 只能静态兜底。2026-11-14 用户裁定：只显示一条，**上行槽位切到
+    // `deepseek-v4-pro-external`**（此前是 `main-auto`，展示名仍是 `DeepSeek V4.1 Flash`）。
+    // 两者真实下行**同一个**模型 `deepseek-v4-1-flash-261017`（响应体 `model` 可证，
+    // 2026-11-14 探针 2/2 稳定）；`hy3-*` / `claude-*` / `gpt-5.4` / `hunyuan-*`
+    // 本账号无授权（400 无效模型 id）或不在用户选择范围内 ⇒ **目录只列一条**。
+    // ⚠️ 真实模型 id（`deepseek-v4-1-flash-261017`）**不能直传**：上游回
+    //    `400 {"code":4130001,"msg":"客户端AI业务错误: 无效模型id"}`，
+    //    只有槽位名可作 `model` 上行 —— 归一逻辑见 `normalizeMarvisModelId`。
+    //
+    // ## 能力登记的依据
+    // · `balance: true`：`POST /v3/marvis_get_wallet` 实测 200，
+    //   `{total_tokens:"10000000", used_tokens:"0", frozen_tokens:"0", …}`
+    //   （**字符串数字**，且**没有任何日期字段** ⇒ 包里只能标 `expiryUnknown`）。
+    // · 省略 `dailyCheckin`：**没有**签到端点。省略的语义就是「后端无可调用
+    //   端点」，与「忘了写」不同 —— 一键签到会把它记成 inactive 而不是 failed。
+    // · 省略 `creditPackages`：余额是单一口袋 + 可选「冻结中」子量，没有任何
+    //   到期批次 ⇒ 名单型展示只会凭空造日期。
+    // · 省略 `rateLimit`（= true）：请求级换号**真的**会写 `modelRateLimits`
+    //   （429 / 额度耗尽 / 风控三条都调 `markLimited`）⇒ 限流按钮必须有。
+    // · 省略 `accountTest`：探活要真发一次推理（消耗真实 token 配额）。
+    // · 省略 `permanentLock` / `usesExpiryWindow`：上游不给任何到期时间，
+    //   两者都以「包带到期时间」为前提。
+    id: 'marvis',
+    label: '腾讯 Marvis',
+    displayName: '腾讯 Marvis',
+    logoClass: 'marvis',
+    credits: { balance: true },
+    // ⚠️ 必须 `llm-<id>`（老契约 DSH ≤0.1.6 的 namespace）。
+    settingsNamespace: 'llm-marvis',
+    // ⚠️ `channel: true`：它持有账号与凭据，是普通渠道；`false` 只留给 `aggregate`。
+    channel: true,
+  },
   {
     // Magicrew（超级麦吉国内站，2026-10-29 接入）。
     // ⚠️ 位置要求（用户明确）：**排在 aggregate 之前 = 倒数第二**。
@@ -1310,4 +1398,53 @@ export function creditCapabilitiesOf(): Record<string, CreditsCapability> {
     })
   }
   return out
+}
+
+/**
+ * **会做「余额到期分档」的渠道**（`id` 全集的唯一真源）。
+ *
+ * ## 为什么需要这张表
+ *
+ * 这些渠道的选号器走 `pickBuddyAccount` / `rankBuddyAccountsByBalance`
+ *（或 Loomy 那份同构实现）：**先按积分到期档位排序，档内才看用户拖拽的顺序**。
+ * 其余渠道（codearts / raccoon / cline / gemini …）是纯池内手动序 ——
+ * 拖拽对它们是**绝对**的优先级。
+ *
+ * 这个差别对用户是**不可见**的，而它正是「拖拽时灵时不灵」这条报障的根源：
+ * 面板文案「按顺序选号」在分档渠道上只是一半真话。
+ * ⇒ 面板据此决定要不要渲染「严格手动顺序」开关，以及要不要补一句说明。
+ *
+ * ## ⚠️ 它必须与真实装配一致
+ *
+ * 来源是 `src/index.ts` 里**每一处** `balance: { kind: 'buddy' | 'loomy' }`
+ * 的 `product`（2026-11-09 逐处清点）。加渠道时**必须同步**，
+ * `tests/unit/strict-manual-order-wiring.spec.ts` 会扫描 `src/index.ts`
+ * 的真实装配做**双向差集**（表多一条 / 少一条都变红），并逐条核对
+ * `isBalanceTieredProvider` —— 漏一家**不会**静默少一个开关。
+ *
+ * ⚠️ **`officeace` 刻意不在表里**：它的分档只发生在**锁定永久积分**时
+ *（`officeace-lock.ts` 的 `permanentLocked() === false` 分支直接走
+ * `resolveUnlocked()`，与手动顺序逐字节同路径）。给它渲染开关会承诺一个
+ * 解锁态下不存在的排序语义。
+ */
+export const BALANCE_TIERED_PROVIDERS: readonly string[] = Object.freeze([
+  'buddy',
+  'workbuddy',
+  'lobsterai',
+  'qoder',
+  'qodercn',
+  'trae',
+  'loomy',
+  'minimax',
+  'minimaxintl',
+  'autoclaw',
+  'autoclawintl',
+  'magicrew',
+  'magicrewintl',
+  'astudio',
+])
+
+/** 该渠道的选号是否会先按余额到期档位排序（见 {@link BALANCE_TIERED_PROVIDERS}）。 */
+export function isBalanceTieredProvider(provider: string): boolean {
+  return BALANCE_TIERED_PROVIDERS.includes(provider)
 }

@@ -115,6 +115,30 @@ if [ -f "$GEMINI_OAUTH" ]; then
   echo "   ✓ gemini-oauth.ts 的 Google OAuth 凭据已确认为空（真值走环境变量注入）"
 fi
 
+# ④c2 第三方开放平台 appid 清洗（安全要求，勿删）：
+# 上游 `marvis.ts` 硬编码了 QQ 互联 / 微信开放平台的 appid。它们虽是**公开标识**
+# （不是 secret），但 **GitHub Push Protection 仍判定为敏感凭据**，实测在
+# 2026-11-15 的同步后收到 "Secrets detected" 告警邮件（commit e843fc2）。
+#
+# 故与 ④c 同策略：源码里改成从环境变量读取，**不留字面量**。
+# 真值用 `MARVIS_QQ_APP_ID` / `MARVIS_WX_APP_ID` 注入；未设置时为空串，
+# marvis 登录会明确报「缺少 appid」而不是静默用错值。
+#
+# ⚠️ 本脚本会被提交进仓库，因此**不得**包含真实 appid 字面量，只能模式匹配。
+MARVIS_FILE="$HERE/vendor/src/marvis.ts"
+if [ -f "$MARVIS_FILE" ]; then
+  # 把 `export const MARVIS_*_APP_ID = '<任意字面量>'` 重写成环境变量读取。
+  sed -i -E "s|^export const MARVIS_QQ_APP_ID *= *'[^']*'|export const MARVIS_QQ_APP_ID = (process.env.MARVIS_QQ_APP_ID ?? '').trim()|" "$MARVIS_FILE"
+  sed -i -E "s|^export const MARVIS_WX_APP_ID *= *'[^']*'|export const MARVIS_WX_APP_ID = (process.env.MARVIS_WX_APP_ID ?? '').trim()|" "$MARVIS_FILE"
+  # 兜底校验：若还有字面量残留（上游格式变了），直接终止，别让告警再次发生。
+  if grep -qE "^export const MARVIS_(QQ|WX)_APP_ID *= *'" "$MARVIS_FILE"; then
+    echo "   ✗ marvis.ts 仍含 appid 字面量（上游格式可能已变化）。" >&2
+    echo "     请手工改成读取环境变量后再提交（否则 GitHub 会发出 secrets 告警）。" >&2
+    exit 1
+  fi
+  echo "   ✓ marvis.ts 的 appid 已改为环境变量读取（无字面量）"
+fi
+
 # ④d 本地补丁（功能扩展，勿删）：
 # 上游的 Gemini 模型表**硬编码 1 个模型**（用户拍板"不拉远端目录"），
 # 而实测账号真正可用 15 个（含 claude-sonnet-4-6 / claude-opus-4-6-thinking）。

@@ -342,6 +342,114 @@ export interface BuddyTierOptions {
   now?: number
   /** ⚠️ 同上：**当前实现不读它**（保留但无效果，别用它做窗口边界用例）。 */
   windowMs?: number
+  /**
+   * 「严格手动顺序」：**档位只决定可用性，不决定先后**（见
+   * {@link rankBuddyAccountsByManualOrder}）。
+   *
+   * 默认 `false` = 既有语义（先按到期档位、档内看手动顺序）。
+   *
+   * ⚠️ 它**不影响** `buddyBalanceTier` 的返回值，只用在那两个排序函数的
+   * 选择上 —— 故传 `true` 时「锁定永久积分」这道门照旧生效。
+   */
+  strictManualOrder?: boolean
+  /**
+   * 「轮换起点」：本会话指定的起始账号 id（`undefined` = 默认起点）。
+   *
+   * 语义：**只把轮换的起点挪到该账号**，不改任何档位/可用性判据。
+   * 详见 {@link rotateFromPreferred}。
+   */
+  rotationStartId?: string
+  /**
+   * 「轮换起点的定位基准」：**全量启用账号**的 id 列表（池序，**不过滤**封禁/限流）。
+   *
+   * ⚠️ 存在的理由（PR #59 正向审计 P1-a）：`rotationStartId` 指向的账号
+   * 可能**不在候选集里**（被账号级封禁 / 被目标模型限流）—— 此时只按
+   * `ranked.findIndex(id === startId)` 判会得到「找不到就原样」，于是
+   * **静默回落默认第一个号**（恰是用户想避开的那个）。
+   *
+   * 提供本列表后，`rotateFromPreferred` 能算出「起点在池里的位次」，再从
+   * 候选里取「位次 ≥ 起点」的第一个 —— 即用户明确要求的「循环到下一个可用」。
+   *
+   * `undefined` / 空数组 / 起点已被删除（不在本列表里）⇒ 保持既有语义
+   * （找不到就原样，不报错）。
+   */
+  enabledAccountIds?: readonly string[]
+}
+
+/**
+ * 「轮换起点」的**唯一实现**：把已排好序的候选从指定账号处绕一圈。
+ *
+ * ## 语义（用户 2026-11-10 需求）
+ *
+ * ```
+ * 策略顺序：A → B → C → D →（回到 A）
+ * 选 C 后： C → D → A → B →（回到 C）
+ * ```
+ *
+ * ⚠️ **只挪起点，不改任何策略**：
+ * - 档位判据照旧（临期优先仍然成立）；
+ * - 可用性过滤照旧（锁定永久积分时「只剩永久」仍不可用）；
+ * - 失败换号照旧（`tried` 循环在旋转后的数组上跑）。
+ *
+ * ## ⚠️ 起点落在「往后第一个可用项」
+ *
+ * 用户选的号**可能当前不可用**，分两种成因，**都必须循环到下一个可用**、
+ * 不能回落默认（用户明确要求）：
+ *
+ * 1. **在候选集里但档位不可用**（`none` 档）—— 向后扫时跳过；
+ * 2. **压根不在候选集里**（账号级封禁 / 目标模型限流，被 `candidatesOf` 滤掉）
+ *    —— 此时只按 `ranked.findIndex(id)` 会得到 `-1`，于是**静默回落默认第一个号**
+ *    （恰是用户想避开的）。PR #59 正向审计 P1-a 实测。
+ *
+ * 成因 2 的修法：调用方额外传 {@link BuddyTierOptions.enabledAccountIds}
+ * （**全量启用账号**的 id 列表，池序、不过滤封禁/限流）。本函数据它算出起点
+ * 的**池位次**，再从候选里取「池位次 ≥ 起点」的第一个 —— 候选是按策略序
+ * 排的，故那个就是「起点之后」的第一个候选。
+ *
+ * ## 三条不变量
+ *
+ * 1. **集合不变**：只旋转，不增删（长度与元素身份都不变）；
+ * 2. **保序**：起点之后 / 之前的各自保持原相对顺序；
+ * 3. **找不到就原样**：`rotationStartId` 指向的账号**已被删除**（不在
+ *    `enabledAccountIds` 里）⇒ 与未设置**逐字节相同**，不报错。
+ *    ⚠️ 与「起点被封禁/限流」**刻意区分**：后者账号还在，用户的选择仍有意义，
+ *    故循环到下一个可用；前者选择已无处可指，回落默认才是唯一合理语义。
+ *
+ * @param ranked - **已按策略排好序**的候选（⚠️ 必须排在旋转之前）
+ * @param options - 与排序同一份选项（需要 `allowPermanent` 判可用性，
+ *   可选 `enabledAccountIds` 定位「不在候选里的起点」）
+ * @returns **新数组**
+ */
+export function rotateFromPreferred<T extends BuddyAccountBalance>(
+  ranked: readonly T[],
+  options: BuddyTierOptions = {},
+): T[] {
+  const startId = options.rotationStartId
+  if (startId === undefined || startId.length === 0) return [...ranked]
+  const directIndex = ranked.findIndex((account) => account.id === startId)
+  const enabledAccountIds = options.enabledAccountIds ?? []
+  let index = directIndex
+  if (index < 0) {
+    // 成因 2：起点不在候选集里。先在全量启用账号里定位它的池位次。
+    const startPosition = enabledAccountIds.indexOf(startId)
+    // 不变量 3：账号已被删除 ⇒ 原样（= 默认起点）。
+    if (startPosition < 0) return [...ranked]
+    // 候选按策略序排；「池位次 ≥ 起点」的第一个就是「起点之后」的第一个候选。
+    index = ranked.findIndex((account) => enabledAccountIds.indexOf(account.id) >= startPosition)
+    // 起点是最后一位、其后没有候选 ⇒ 绕回开头（循环语义）。
+    if (index < 0) index = 0
+  }
+  // ⚠️ 从 index 起**向后**找第一个可用项（step = 0 时先检查自己）。
+  let anchor = -1
+  for (let step = 0; step < ranked.length; step += 1) {
+    const at = (index + step) % ranked.length
+    if (buddyTierUsable(buddyBalanceTier(ranked[at]!, options))) { anchor = at; break }
+  }
+  // 全不可用 ⇒ 原样，交给上层报出真实原因（不要在这里抛）。
+  if (anchor < 0) return [...ranked]
+  // 起点已是首位 ⇒ 无需旋转（但仍返回新数组，保持「不改入参」约定）。
+  if (anchor === 0) return [...ranked]
+  return [...ranked.slice(anchor), ...ranked.slice(0, anchor)]
 }
 
 /**
@@ -408,6 +516,52 @@ export function rankBuddyAccountsByBalance<T extends BuddyAccountBalance>(
   return accounts
     .map((account, index) => ({ account, index, tier: buddyBalanceTier(account, options) }))
     .sort((a, b) => (a.tier - b.tier) || (a.index - b.index))
+    .map((entry) => entry.account)
+}
+
+/**
+ * 「严格手动顺序」版的候选排序：**档位只当可用性判据，不当先后判据**。
+ *
+ * ## 它与 {@link rankBuddyAccountsByBalance} 的唯一差别
+ *
+ * | | 默认（`rankBuddyAccountsByBalance`） | 严格手动顺序 |
+ * |---|---|---|
+ * | 先后由谁决定 | 先按档位，**档内**才看手动顺序 | 一律按手动顺序 |
+ * | 档位还剩什么用 | 决定谁先 | **只决定「谁还可用」**（`none` 档沉底） |
+ *
+ * ## 为什么「沉底」这一条不能一起去掉
+ *
+ * `none` 档包含两类账号：**余额查询失败**的，和**锁定永久积分后只剩永久积分**的。
+ * 后者正是「锁定永久积分」要保护的对象 —— 若严格模式把它当普通候选排在最前，
+ * 用户明明锁了永久积分，请求仍会落到那个号上并消耗永久积分（不可撤回）。
+ *
+ * ⇒ 严格模式**保留档位的筛选语义**（`none` 沉底），只**放弃档位的排序语义**：
+ * `expiring` 与 `permanent` 两档在严格模式下**同权**，全都按用户拖的顺序排。
+ *
+ * ⚠️ 这与「锁定永久积分」的既有判据不冲突：`buddyBalanceTier` 在
+ * `allowPermanent: false` 时对「只剩永久积分」的账号直接返回 `none`，
+ * 于是它照样被沉底 —— 锁定语义在两条排序里完全一致。
+ *
+ * ⚠️ 稳定排序：`Array.prototype.sort` 在现代引擎是稳定的，但这里的比较器本身
+ * 就带原始下标兜底，故不依赖引擎实现细节。
+ *
+ * @param accounts - 待排序账号（顺序即手动优先级）。
+ * @param options - 与 {@link rankBuddyAccountsByBalance} 同义（`allowPermanent` 决定
+ *   哪些账号算「不可用」）。
+ * @returns **新数组**（不修改入参）。
+ */
+export function rankBuddyAccountsByManualOrder<T extends BuddyAccountBalance>(
+  accounts: readonly T[],
+  options: BuddyTierOptions = {},
+): T[] {
+  return accounts
+    .map((account, index) => ({
+      account,
+      index,
+      // ⚠️ 关键：只保留「可用 / 不可用」这一层，**不保留三档的先后**。
+      unusable: buddyTierUsable(buddyBalanceTier(account, options)) ? 0 : 1,
+    }))
+    .sort((a, b) => (a.unusable - b.unusable) || (a.index - b.index))
     .map((entry) => entry.account)
 }
 

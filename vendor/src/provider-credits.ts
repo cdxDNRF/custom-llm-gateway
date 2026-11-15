@@ -70,9 +70,14 @@ import {
 } from './minimax-credits.js'
 import { fetchRaccoonCreditBalance } from './raccoon-credits.js'
 // ⚠️ **本 fork 独有**（魔搭，2026-10-17）：魔粒余额原语。
+import { claimModelscopeDaily } from './modelscope-checkin.js'
 import { fetchModelscopeBalanceDetailed } from './modelscope-credits.js'
 import type { ModelscopeCredential } from './modelscope.js'
 import { MODELSCOPE } from './modelscope-product.js'
+// ⚠️ 腾讯 Marvis（2026-11-09）：钱包余额原语（`/v3/marvis_get_wallet`）。
+import { fetchMarvisBalanceDetailed } from './marvis-credits.js'
+import type { MarvisCredential } from './marvis.js'
+import { MARVIS } from './marvis-product.js'
 // ⚠️ **本 fork 独有**（超级麦吉 Magicrew，2026-10-29）：积分余额原语。
 import { fetchMagicrewBalanceDetailed } from './magicrew-credits.js'
 // ⚠️ **本 fork 独有**（Magicrew 每日签到，2026-11-01 用户要求接入）：
@@ -85,6 +90,9 @@ import { claimCodelyDailyCheckIn, fetchCodelyBalanceDetailed } from './codely-cr
 import type { CodelyCredential } from './codely-auth.js'
 import { fetchAccioBalanceDetailed } from './accio-credits.js'
 import { fetchAstudioBalanceDetailed, claimDaily } from './astudio-credits.js'
+// ⚠️ **本 fork 独有**（豆包，2026-10-29）：签到/余额原语（端点待实测，如实 inactive）。
+import { claimDoubaoDailyCheckin, fetchDoubaoBalanceDetailed } from './doubao-credits.js'
+import type { DoubaoCredential } from './doubao.js'
 import { fetchAutoclawBalanceDetailed, claimAutoclawDailyQuota } from './autoclaw-credits.js'
 import { AUTOCLAW_INTL } from './autoclaw-product.js'
 import { fetchTraeCreditBalance, claimTraeDailyCheckin, fetchTraeCheckinStatus } from './trae-credits.js'
@@ -505,10 +513,49 @@ export function createProviderCredits(
      * ⚠️ 用 {@link ProviderCredits.fetchBalanceDetailed}：三种失败的**用户动作**
      * 完全不同（Key 失效 → 重生成；端点侧拒绝 → 多半是账号未实名，换 Key 无用；
      * 缺字段 → 上游改版该报「读数格式变了」），压成笼统的「查询失败」会误导。
+     *
+     * ⚠️⚠️ **`precheckStatus: false` 的理由（2026-11-15，PR #83）：本家必须在账本上
+     * 预检，不是查状态端点。** `claimModelscopeDaily` 自己先读一遍发放记录，
+     * 只要今天已经有 `daily_active`（且金额 > 0）就直接返回 `already-claimed`，
+     * **一次登录请求都不发**。外部再走一遍 `CheckinStatus` 只会多打一次上游
+     * —— 而本家唯一的状态来源就是同一份发放记录，等于把同一个请求发两遍。
+     *
+     * ⚠️ 反过来也成立：**「不发登录请求」这条约束只有 claim 内部守得住**
+     * （外部预检看不见「今天已到账但 `CheckinStatus` 未就绪」这个中间态）。
+     * 所以这一格**不要**照抄 `codearts`/`autoclaw` 那几家的 `true`。
      */
     modelscope: {
       fetchBalanceDetailed: async (credential) =>
         fetchModelscopeBalanceDetailed(credential as ModelscopeCredential, MODELSCOPE),
+      precheckStatus: false,
+      claim: (credential) => claimModelscopeDaily(credential as ModelscopeCredential),
+    },
+
+    /**
+     * 腾讯 Marvis（2026-11-09）：**本 fork 独有**。
+     *
+     * 真端点 `POST https://yybadaccess.3g.qq.com/v3/marvis_get_wallet`（UAL 业务
+     * 签名头 + body `"{}"`），实测 200 返回
+     * `{total_tokens:"10000000", used_tokens:"0", frozen_tokens:"0",
+     *   avail_tokens:"10000000", total_cost:0, status:1}` ——
+     * ⚠️ **数字是字符串**（解析在 `fetchMarvisBalanceDetailed` 内），且
+     * ⚠️ **没有任何日期字段** ⇒ 包必须标 `expiryUnknown`（不得编造每日重置时刻）。
+     *
+     * ⚠️ 用 `fetchBalanceDetailed`（不是 `fetchBalance`）：401/403 / 业务码非 0 /
+     * 缺字段三种失败的**用户动作**完全不同（重新登录 / 上游改版 / 账号未开通），
+     * 压成笼统的「查询失败」会误导。
+     */
+    marvis: {
+      fetchBalanceDetailed: async (credential) =>
+        fetchMarvisBalanceDetailed(credential as MarvisCredential, MARVIS),
+      /**
+       * ⚠️ 2026-11-09 整支评审 M5：Marvis **没有**签到端点（钱包 `/v3/marvis_get_wallet`
+       * 是只读的，9 条候选端点全 404）。UI 隐藏了「一键签到」按钮，但绕过 UI 调
+       * `credits.claimAll` 时若不给这句，用户拿到的是泛化的
+       * `unsupported provider: marvis` —— 而 `provider-runtime.ts` 的头注释明写
+       * 「能力缺失必须给可读文案、不得退化成 unsupported provider」。
+       */
+      claimUnavailableReason: 'Marvis 没有每日签到接口：令牌额度由服务端每日发放，无需手动领取',
     },
 
     /**
@@ -707,6 +754,39 @@ export function createProviderCredits(
     accio: {
       fetchBalanceDetailed: async (credential) =>
         await fetchAccioBalanceDetailed(credential as AccioCredential),
+    },
+
+    /**
+     * 豆包（Doubao，字节跳动）：**签到端点已真机实测**（2026-11-03），余额无概念。
+     *
+     * ⚠️ 用 `fetchBalanceDetailed` + 显式 `claim` 两个原语（`doubao-credits.ts`）：
+     *    前者**无条件**回 `{ balance: null, error: '豆包无积分余额概念…' }` ——
+     *    这是如实的「没有这个概念」，不是「还没实测」。**正常路径不会调用到它**：
+     *    `credits.balances` 端点在查表分派**之前**就把豆包短路成
+     *    `{ accounts: [] }`（`src/jet-hub-rpc.ts`），故统计带永远拿到空列表、
+     *    不会因为没有余额而把 `creditsPartial` 误置位。保留它只为让本表形状
+     *    统一（`credits.claimAll` 与 `credits.balances` 共用这张表），且万一有
+     *    调用方绕过端点时仍能拿到可读原因而不是抛出。
+     * ⚠️ 签到侧是**实测**的（`POST DOUBAO_CHECKIN_PATH` 回
+     *    `checked_in:true, reward_amount:200, continuous_days:2, idempotent:true`，
+     *    2026-11-03 真机 + `docs/agent-notes/providers-doubao.md`）。
+     *    ⚠️ 此前本段注释写「上游端点待实测」「本家没有独立的签到状态端点」两句
+     *    **都是错的**（2026-11-13 审计 P2 更正）：状态端点确实存在
+     *    （`DOUBAO_CHECKIN_STATUS_PATH = '/alice/ug/campaign/landing/get'`，
+     *    被 `buildCheckinPageScript` 真请求），只是它**不能短路签到**。
+     */
+    doubao: {
+      fetchBalanceDetailed: async (credential) =>
+        await fetchDoubaoBalanceDetailed(credential as DoubaoCredential),
+      claim: async (credential) =>
+        await claimDoubaoDailyCheckin(credential as DoubaoCredential),
+      // ⚠️ `precheckStatus: false` 的**真实理由**（2026-11-13 更正）：状态端点
+      //    `landing/get` 虽存在，但**已签账号也回空活动**（签完当天就没有可领对象
+      //    了，2026-11-03 实测）⇒ 据它短路会把「今天已签」误报成「没有活动」
+      //    （`src/doubao-signin.ts:214-217` 逐字记着这条）。预检拿不到确定性结论，
+      //    只会白发一次带 `a_bogus` 签名的请求（那要现场起一棵浏览器进程树）。
+      //    与 codely / loomy 同因。
+      precheckStatus: false,
     },
 
     /**

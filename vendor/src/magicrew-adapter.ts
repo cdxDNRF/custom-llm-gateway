@@ -66,6 +66,7 @@ import {
   MAGICREW_MIN_MAX_TOKENS,
   MAGICREW_REASONING_EFFORTS,
   MAGICREW_DEFAULT_EFFORT,
+  MAGICREW_USER_AGENT,
   magicrewFallbackModelOf,
   type MagicrewProduct,
 } from './magicrew-product.js'
@@ -88,7 +89,12 @@ export interface MagicrewAdapterOptions {
   readonly warn?: (message: string) => void
   readonly now?: () => number
   readonly accountPool?: AccountPool
-  readonly resolveCredential?: () => Promise<MagicrewCredential | undefined>
+  /**
+   * ⚠️ **第二参 `sessionId` 是「轮换起点」的作用域键**（PR #59 正向审计 P1-b）：
+   * 适配器必须把 `GenerateOptions.sessionId` 透传进来，否则选号层永远拿到
+   * `undefined` ⇒ 面板选的起点**静默失效**（tsc 因函数参数逆变不报）。
+   */
+  readonly resolveCredential?: (modelId?: string, sessionId?: string) => Promise<MagicrewCredential | undefined>
   readonly fetchRemoteModels?: () => Promise<readonly MagicrewCatalogModel[]>
   /**
    * 读图入口（任务 6 在 `index.ts` 桥接 `ctx.attachments.readImage`）。
@@ -101,14 +107,12 @@ export interface MagicrewAdapterOptions {
 }
 
 /**
- * 上游 UA（缺了偶发 403）。
+ * 上游 UA —— 定义在 `magicrew-product.ts` 的 {@link MAGICREW_USER_AGENT}。
  *
- * ⚠️ 与 `magicrew-auth.ts` / `magicrew-catalog.ts` 里那两份**逐字相同**：
- * 三处各留一份是既有形态（不改骨架），但改的时候必须一起改。
+ * ⚠️ **不要再在这里写一份字面量**（issue IKTPRV）：五个生产者打同一个
+ * `product.host`，复制 5 份就会出现「改一个忘四个」⇒ 一个入口好了、别的入口
+ * 照旧 405。取值的历史与真机矩阵见那个常量自己的注释。
  */
-const USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-  + '(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36'
 
 /**
  * 档位声明 —— 上游认 7 档但**强度不被区分**（见 `MAGICREW_REASONING_EFFORTS`）
@@ -189,7 +193,7 @@ export class MagicrewAdapter extends LlmAdapter {
   private readonly fetchImpl: typeof fetch
   private readonly warnImpl: (message: string) => void
   private readonly nowImpl: () => number
-  private readonly resolveCredentialImpl: () => Promise<MagicrewCredential | undefined>
+  private readonly resolveCredentialImpl: (modelId?: string, sessionId?: string) => Promise<MagicrewCredential | undefined>
   /**
    * 倍率表（model_id → inputPoints/outputPoints），由 loadModelPoints 填充。
    * 懒加载、失败静默：装饰性信息，拉不到就当没有，绝不影响目录本身。
@@ -312,7 +316,7 @@ export class MagicrewAdapter extends LlmAdapter {
    * 否则会把这段 JSON 当 SSE 读，症状退化成「没收到任何内容块」，与真因相距很远。
    */
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    const credential = await this.resolveCredentialImpl()
+    const credential = await this.resolveCredentialImpl(options.model, options.sessionId)
     if (credential === undefined || credential.apiKey === undefined || credential.apiKey.length === 0) {
       throw new LlmError('超级麦吉账号未登录或缺少 api_key，请重新登录', 'AUTH')
     }
@@ -321,7 +325,7 @@ export class MagicrewAdapter extends LlmAdapter {
       authorization: `Bearer ${credential.apiKey}`,
       'content-type': 'application/json',
       accept: 'text/event-stream',
-      'user-agent': USER_AGENT,
+      'user-agent': MAGICREW_USER_AGENT,
       origin: this.product.webOrigin,
       // ⚠️ 聊天网关本身不校验 referer（实测 200），但与其余 magicrew 请求统一：
       //    同一上游的 profile / gateway-token 两个端点缺了它就是 403 空 body。

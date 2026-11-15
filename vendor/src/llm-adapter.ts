@@ -14,6 +14,7 @@ import type {
 } from '@deepseek-ai/dsh-llm'
 import { ReasoningEffortId, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { AccountPool } from './account-pool.js'
+import { isInsideAggregateDispatch } from './aggregate-dispatch-context.js'
 import { createModelCatalog, isCatalogFreshFor, type CatalogEntry, type ModelCatalog } from './model-catalog.js'
 import { RemoteCatalogGate } from './remote-catalog-gate.js'
 import { broadcastCatalogChanged } from './catalog-broadcast.js'
@@ -613,7 +614,18 @@ function clampCodeArtsMaxTokens(value: number | undefined): number | undefined {
 
 export interface CodeArtsAdapterOptions {
   credentialRef: CredentialRef
-  resolveCredential: () => Promise<CodeArtsCredential | undefined>
+  /**
+   * ⚠️⚠️ **第二参 `sessionId` 是「轮换起点」的作用域键**（PR #59 正向审计 P1-b）。
+   *
+   * 适配器必须把 `GenerateOptions.sessionId` 透传进来，否则选号层的
+   * `preferredRotationFor(provider, sessionId)` 永远拿到 `undefined` ⇒
+   * 面板上选好的起点**完全不生效**（且零报错、tsc 也不报 —— 函数参数逆变，
+   * 签名少一个参数在 TypeScript 里是合法的）。
+   *
+   * 同一个坑在同仓 10 个适配器上已经踩过一轮（`rotation-session-id-wiring.spec.ts`
+   * 的 `ADAPTERS` 守着它们）；codearts 原先不在那张表里，故结构性看不见。
+   */
+  resolveCredential: (modelId?: string, sessionId?: string) => Promise<CodeArtsCredential | undefined>
   refresh: () => Promise<void>
   /** 动态拉取远端模型列表；失败时调用方回退到静态列表。 */
   fetchRemoteModels?: () => Promise<RemoteModel[]>
@@ -2155,10 +2167,10 @@ export class CodeArtsAdapter extends LlmAdapter {
   }
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    let credential = await this.options.resolveCredential()
+    let credential = await this.options.resolveCredential(options.model, options.sessionId)
     if (credential === undefined || Date.parse(credential.expires_at) <= Date.now()) {
       await this.options.refresh()
-      credential = await this.options.resolveCredential()
+      credential = await this.options.resolveCredential(options.model, options.sessionId)
     }
     if (credential === undefined || !credential.access_key_id || !credential.secret_access_key || !credential.security_token) {
       throw new LlmError('codearts: no usable credential; log in first', 'MISSING_CREDENTIAL')
@@ -2704,7 +2716,7 @@ export class CodeArtsAdapter extends LlmAdapter {
         if (isAuthError(response.status, errorText) && !authRefreshed) {
           authRefreshed = true
           await this.options.refresh()
-          credential = await this.options.resolveCredential()
+          credential = await this.options.resolveCredential(options.model, options.sessionId)
           if (credential === undefined || !credential.access_key_id || !credential.secret_access_key || !credential.security_token) {
             throw new LlmError('codearts: credential missing after refresh; log in again', 'MISSING_CREDENTIAL')
           }
@@ -2918,6 +2930,16 @@ export class CodeArtsAdapter extends LlmAdapter {
       // 保持静默，web 显示 harness 自身的"运行中"状态。每次重试前查询
       // 状态端点：终态（error/queue_full）立即抛错，其余情况
       // （waiting/working/端点不可达）等待后直接重试 chat。
+      //
+      // ⚠️⚠️ **聚合调用不等待，立刻按 `QUEUE` 失败**（2026-11-14，与 qoder 同一故障形态）：
+      //    聚合只在候选**报错**时切换下一个候选，而这里的排队是**静默**重试（最长
+      //    30 分钟、不产出任何帧）⇒ 聚合等不到错误，请求被锁死在本渠道，客户端一个字节
+      //    都收不到。判据见 `aggregate-dispatch-context.ts`；直连 codearts 时没有
+      //    「下一个候选」，仍走下方的排队等待，行为不变。
+      if (isInsideAggregateDispatch()) {
+        console.warn(`[codearts] 上游排队（${options.model}）：聚合调用不等待，交由聚合切换下一个候选`)
+        throw new LlmError(`codearts: 上游模型排队中（${options.model}，聚合调用不等待，交由聚合切换下一个候选）`, 'QUEUE')
+      }
       queueAttempts += 1
       if (queueAttempts > QUEUE_MAX_ATTEMPTS) {
         throw new LlmError('codearts: queue wait timed out after 30 minutes', 'QUEUE')

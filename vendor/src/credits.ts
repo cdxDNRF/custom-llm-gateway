@@ -153,6 +153,11 @@ export type ClaimOutcome =
       isStreakDay: boolean
       delayedMessage?: string
       /**
+       * 本次领到的逐笔积分及其到期时刻（毫秒）。目前只有 Qoder 下发
+       * （领取响应顶层 `expiresAt`），用于本地「领取记录」推算资源包逐笔到期。
+       */
+      grants?: ReadonlyArray<{ amount: number; expiresAtMs: number }>
+      /**
        * ★ `credit` 的单位（2026-10-03 新增）。
        *
        * ⚠ **缺省按「积分」处理** ⇒ 其余 provider 行为逐字不变。
@@ -232,6 +237,28 @@ export interface CreditPackage {
    * ⚠️ 不要把猜测的零点写进来 —— 只有平台文档/响应明确给出时才填。
    */
   expiryNote?: string
+  /**
+   * 该池**会过期、但我们拿不到逐笔到期时刻**（上游只给聚合标量）。
+   *
+   * ⚠️⚠️ 为什么必须有这个字段（Gitee issue **IKTLMX**，2026-11-08）：
+   * 「没有 `deductionEndTime`」在展示层被读成**真·永久**（`credit-expiry.js`
+   * 的 `permanent` 桶 ⇒ 卡片写「永久 3000」），而这句断言对 Qoder 的
+   * `addOnQuota`（「个人资源包」）**是错的**：官方用量页把它拆成
+   * **30 × 100 credits 的每日领取、逐笔 30 天后作废**（截图实测
+   * `2026-11-07` … `2026-12-07` 每天一条）。⇒ 用户看到「永久」就不会去抢救
+   * 即将作废的额度，而「临期」桶存在的唯一目的正是防这个。
+   *
+   * ⇒ 语义是：「上游没给日期」**不等于**「永不到期」。置 `true` 的包在
+   * 分桶时仍然计入 `permanent`（**选号 / 永久锁 / 聚合轮换的行为一格都不变**），
+   * 只是展示层把它从「永久」改口径成「到期未知」，并单独给出金额
+   * （`splitCreditsByExpiry` 的 `unknownExpiry` 是 `permanent` 的**子量**，
+   * 不是并列的第 5 个桶 —— 守恒式仍是四段）。
+   *
+   * ⚠️ **只在上游确实会过期、而本仓确实拿不到日期时置位**。反过来，
+   * 像 Loomy 的「永久积分」那种平台**明确**说永久的池子**不得**置位 ——
+   * 那会把真永久降级成「未知」，同样是假话。逐渠道判断，不要全局默认。
+   */
+  expiryUnknown?: boolean
   /**
    * 该包的**扣费截止时间**（毫秒时间戳；实测缺失或 0 = 服务端未下发）。
    *
@@ -373,6 +400,8 @@ export interface CreditBalance {
    * UI 可以据此提示「另有 N 已失效」，既不误导也不丢信息。
    */
   expiredTotal: number
+  /** 日奖励发放记录中最近的到期时刻（毫秒），仅用于展示，不表示该批魔粒仍有余额。 */
+  dailyGrantExpiresAt?: number
   /**
    * `total` 中**即将到期**的额度（可选；`undefined` = 上游未下发该口径）。
    *

@@ -2,12 +2,14 @@ import { Context } from '@deepseek-ai/cordis'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { BuddyCredential } from './buddy.js'
 import type { BuddyProduct } from './product.js'
-import { createJetHubStore, clearRejectionLayer, DEFAULT_PANEL_ENTRY, isValidResetAtMs, MAX_DATE_MS, mergeLegacyLoomyLock, sanitizeAccounts, sanitizeAggregateAllowed, sanitizeAggregateOrder, sanitizeAggregateOrderMode, sanitizeAggregateRejections, sanitizeDisabledModels, sanitizeMinimaxXff, sanitizePanelEntry, sanitizePermanentLocks, sanitizeProviderClosed, withAllowed, withoutAllowed } from './jet-hub-store.js'
-import type { AggregateAllowedMap, AggregateOrderMap, AggregateOrderMode, AggregateRejectionMap, JetHubStore, JetHubState, ModelDisableMap, PanelEntry, PermanentLockMap, ProviderClosedMap } from './jet-hub-store.js'
+import { createJetHubStore, clearRejectionLayer, DEFAULT_PANEL_ENTRY, isValidResetAtMs, MAX_DATE_MS, mergeLegacyLoomyLock, sanitizeAccounts, sanitizeAggregateAllowed, sanitizeAggregateOrder, sanitizeAggregateOrderMode, sanitizeAggregateRejections, sanitizeDisabledModels, sanitizeMinimaxXff, sanitizePanelEntry, sanitizePermanentLocks, sanitizePreferredRotation, sanitizeProviderClosed, sanitizeStrictManualOrder, withAllowed, withoutAllowed } from './jet-hub-store.js'
+import type { AggregateAllowedMap, AggregateOrderMap, AggregateOrderMode, AggregateRejectionMap, JetHubStore, JetHubState, ModelDisableMap, PanelEntry, PermanentLockMap, PreferredRotationMap, ProviderClosedMap, StrictManualOrderMap } from './jet-hub-store.js'
 import { createPermanentLockStore } from './permanent-lock-store.js'
 import type { PermanentLockRead, PermanentLockStore } from './permanent-lock-store.js'
 import { normalizeOpencodeGeneration } from './opencode-auth.js'
 import { maskProxyPassword } from './proxy-mask.js'
+import { qoderWebRefName } from './qoder-web-usage.js'
+import { qoderTrafficGuardEnabled, type QoderTrafficProvider } from './qoder-traffic-guard.js'
 // ⚠️ `model-queue.ts` **零 import**（纯函数模块，见其模块头）⇒ 不引入环。
 import { nextUtc8DayStartMs } from './model-queue.js'
 import { readTokenLedgerDayMap, utc8DayKey } from './token-ledger.js'
@@ -307,6 +309,37 @@ export function isPolicyBlockedAccount(
   return isValidResetAtMs(entry.policyBlockedAtMs)
 }
 
+/**
+ * 「轮换起点」在**无余额档位**路径上的旋转（池选号专用）。
+ *
+ * ## 与 `buddy-balance-rank.ts` 的 `rotateFromPreferred` 的分工
+ *
+ * | | 本函数 | `rotateFromPreferred` |
+ * |---|---|---|
+ * | 用于 | 池选号（codearts / cline / gemini / opencode …） | 余额分档渠道（buddy 系 / trae / qoder …） |
+ * | 判可用性 | **不需要** —— 候选已过 enabled / 封禁 / 限流 ⇒ 全是可用项 | 需要（锁定永久积分时「只剩永久」不可用） |
+ * | 语义 | 纯旋转 | 旋转 + **起点跳到往后第一个可用项** |
+ *
+ * ⚠️ **刻意不合并**：合并会把「需要余额才能判可用性」这件事带进池选号路径，
+ *    而那条路径**拿不到余额**（也不该为它查一次）。
+ *
+ * ## 三条不变量
+ *
+ * 1. **集合不变**：只旋转，不增删；
+ * 2. **保序**：起点前后各保持原相对顺序；
+ * 3. **找不到 / 首位 ⇒ 原样**（仍返回新数组，不改入参）。
+ */
+function rotateFromAccountId<T extends { id: string }>(
+  candidates: readonly T[],
+  rotationStartId: string | undefined,
+): T[] {
+  const copy = [...candidates]
+  if (rotationStartId === undefined || rotationStartId.length === 0) return copy
+  const index = copy.findIndex((c) => c.id === rotationStartId)
+  if (index <= 0) return copy
+  return [...copy.slice(index), ...copy.slice(0, index)]
+}
+
 export class AccountPool {
   /** 持久化后端；两个后端都不可用时是仅内存实现。 */
   private readonly store: JetHubStore
@@ -392,6 +425,7 @@ export class AccountPool {
    * 的唯一后果是回到默认启用，用户再关一次即可。
    */
   private gatewayEnabledCache = true
+  private qoderTrafficGuard: NonNullable<JetHubState['qoderTrafficGuard']> = {}
   /**
    * 「允许局域网访问」开关的进程内副本（2026-10-20）。
    *
@@ -422,6 +456,18 @@ export class AccountPool {
    * 唯一后果是回到手动顺序，用户再开一次即可。
    */
   private sessionBalanceCache = true
+  /**
+   * 「严格手动顺序」开关表的进程内副本（{@link StrictManualOrderMap}）。
+   *
+   * 缺键语义是**关闭**（= 升级前行为：先按积分到期档位、档内才看手动顺序）。
+   *
+   * ⚠️ 方向取决于「能不能接受静默的行为反转」而不是「哪个更像缺陷」：把默认写成
+   * 开启，等于让所有老用户升级后**在不知情的前提下**改变选号策略（余额分档不再
+   * 生效 ⇒ 永久积分可能被提前消耗、临期积分可能放过期）。默认关闭时最坏结果只是
+   * 「用户仍需要显式开一次开关」，那是可见、可逆的。
+   */
+  private strictManualOrderCache: StrictManualOrderMap = {}
+  private preferredRotationCache: PreferredRotationMap = {}
   /**
    * 「面板入口」的进程内副本：Jet Hub 的唯一入口位置（两个取值互斥）。
    *
@@ -557,6 +603,7 @@ export class AccountPool {
       this.aggregateOrderModeCache = state.aggregateOrderMode === 'manual' ? 'manual' : 'expiry'
       // 网关开关同理：老文档没有该键 → 保持默认启用。
       this.gatewayEnabledCache = state.gatewayEnabled !== false
+      this.qoderTrafficGuard = state.qoderTrafficGuard ?? {}
       // 局域网开关同理：老文档没有该键 → 保持默认关闭（安全默认，暴露面变大
       // 必须是显式选择）。与 store 侧 `sanitizeGatewayAllowLan` 同一判据。
       this.gatewayAllowLanCache = state.gatewayAllowLan === true
@@ -576,6 +623,10 @@ export class AccountPool {
       // 供应商关闭意图同理：老文档没有该键 → 空表（没有任何供应商被关闭，
       // 与升级前行为一致）。**过一遍 sanitize**：老文档里可能有脏值。
       this.providerClosedCache = sanitizeProviderClosed(state.providerClosed)
+      // 严格手动顺序同理：老文档没有该键 → 空表（= 全部走余额分档，与升级前一致）。
+      // 过一遍 sanitize：老契约后端可能绕过 schema 直接给出原始文档。
+      this.strictManualOrderCache = sanitizeStrictManualOrder(state.strictManualOrder)
+          this.preferredRotationCache = sanitizePreferredRotation(state.preferredRotation)
     }
     this.loadLocks(state)
   }
@@ -648,10 +699,13 @@ export class AccountPool {
    * `.catch()` 派生量更新 {@link storeChain}，让**链本身不被一次失败打断**
    * ——否则后续所有写都会跟着拒绝，账号池进入永不落盘状态。
    */
-  private queueStoreSave(): Promise<void> {
-    if (this.store.kind === 'memory') return Promise.resolve()
+  private queueStoreSave(qoderUpdate?: { provider: QoderTrafficProvider; enabled: boolean }): Promise<void> {
+    if (this.store.kind === 'memory' && qoderUpdate === undefined) return Promise.resolve()
     const next = this.storeChain.then(async () => {
-      await this.store.save({
+      const qoderTrafficGuard = qoderUpdate === undefined
+        ? this.qoderTrafficGuard
+        : { ...this.qoderTrafficGuard, [qoderUpdate.provider]: qoderUpdate.enabled }
+      if (this.store.kind !== 'memory') await this.store.save({
         accounts: this.cache,
         disabledModels: this.modelCache,
         // 与上面两份同源快照（见本方法注释：分两次快照会让同一份文档里的字段互相矛盾）。
@@ -666,6 +720,7 @@ export class AccountPool {
         // ⚠️ 必须与账号、黑名单取自**同一时刻**的快照（见本方法的注释）：
         // 分两次快照会让同一份文档里的字段互相矛盾。
         gatewayEnabled: this.gatewayEnabledCache,
+        qoderTrafficGuard,
         // ⚠️ 必须与上面取自同一时刻的快照（replace 是整体替换语义）：
         //    漏键 ⇒ 用户打开的「允许局域网访问」在任何一次其它写入时被抹掉，
         //    重启后静默回到只绑回环（用户会以为开关坏了）。
@@ -675,6 +730,11 @@ export class AccountPool {
         //    漏键会让用户明确关闭的「会话负载均衡」在任何一次其它写入时被抹掉，
         //    重启后静默回到开启。
         sessionBalanceEnabled: this.sessionBalanceCache,
+        // ⚠️ **必须带上本键**（与上面几个新键是同一个 `replace` 整体替换陷阱）：
+        //    漏键 ⇒ 用户开过的「严格手动顺序」在**任何**一次其它写入时被抹掉，
+        //    重启后静默回到余额分档优先（用户只看到「拖拽又不灵了」）。
+        strictManualOrder: this.strictManualOrderCache,
+            preferredRotation: this.preferredRotationCache,
         // ⚠️ **必须带上本键**（与 `nativeWebSearchEnabled` 同一个整体替换陷阱）：
         //    漏键会让用户改过的面板入口在**任何**一次账号/黑名单/网关/顺序写入时
         //    被静默清掉，重启后入口又变回默认「仅侧栏」。
@@ -690,6 +750,7 @@ export class AccountPool {
         //    ⇒ 重启后供应商静默回到「已打开」（Gitee issue IKP8OF 原样复发）。
         providerClosed: this.providerClosedCache,
       })
+      this.qoderTrafficGuard = qoderTrafficGuard
     })
     this.storeChain = next.catch(() => {})
     return next
@@ -1116,6 +1177,16 @@ export class AccountPool {
     return this.gatewayEnabledCache
   }
 
+  qoderTrafficGuardEnabled(provider: QoderTrafficProvider): boolean {
+    this.ensureLoaded()
+    return this.qoderTrafficGuard[provider] ?? qoderTrafficGuardEnabled()
+  }
+
+  setQoderTrafficGuardEnabled(provider: QoderTrafficProvider, enabled: boolean): Promise<void> {
+    this.ensureLoaded()
+    return this.queueStoreSave({ provider, enabled })
+  }
+
   /**
    * 打开/关闭本机 OpenAI 网关并落盘。
    *
@@ -1228,6 +1299,144 @@ export class AccountPool {
     await this.queueStoreSave()
   }
 
+  /**
+   * 该 provider 是否开启了「严格手动顺序」。
+   *
+   * **开** = 拖拽顺序是**唯一**的优先级判据：选号器不再按积分到期档位重排先后
+   *（「锁定永久积分」这道门照旧生效 —— 只剩永久积分的账号依然不可用）；
+   * **关**（缺键 / 老文档）= 升级前行为：余额分档优先、档内才看手动顺序。
+   *
+   * ⚠️ 调用方（`credential-resolver.ts` 的分档编排）**必须每次现读**，不能缓存
+   * 返回值：用户在面板上随时可能切换。
+   *
+   * ⚠️ 缺键语义是**关闭**，见 {@link strictManualOrderCache} 的说明。
+   */
+  strictManualOrder(provider: string): boolean {
+    this.ensureLoaded()
+    return this.strictManualOrderCache[provider] === true
+  }
+
+  /**
+   * 打开/关闭某 provider 的「严格手动顺序」并落盘。
+   *
+   * ⚠️ 与 {@link setProviderClosed} 同款：走同一条写队列（`queueStoreSave`），
+   * 不能自己 `store.save(...)` —— 那会与账号/黑名单的写入乱序覆盖。
+   */
+  async setStrictManualOrder(provider: string, enabled: boolean): Promise<void> {
+    this.ensureLoaded()
+    if (provider.length === 0) return
+    const current = this.strictManualOrderCache[provider] === true
+    if (current === enabled) return
+    const next: StrictManualOrderMap = { ...this.strictManualOrderCache }
+    // 稀疏表：关闭时**删键**而不是写 `false`，与 `sanitizeStrictManualOrder`
+    // 「只认显式 true」的读侧判据对称（写 `false` 也能活，但会留下永不消费的噪音键）。
+    if (enabled) next[provider] = true
+    else delete next[provider]
+    this.strictManualOrderCache = next
+    this.loaded = true
+    if (this.store.kind === 'memory') {
+      this.ctx.logger?.warn?.('[jet-hub] 无持久化后端，严格手动顺序开关仅本次会话有效')
+      return
+    }
+    await this.queueStoreSave()
+  }
+
+  /**
+   * 「轮换起点」：某 provider 在某**会话**下指定的起始账号 id。
+   *
+   * `undefined` = 默认起点（不干预）。**只挪起点，不改任何选号策略**。
+   *
+   * ⚠️ 空 `sessionId` 恒返回 `undefined` —— 空串会让「默认」与「某会话」撞成同一个键。
+   * ⚠️ **每次现读，不缓存**：用户随时可能在面板上改。
+   * ⚠️ 返回的 id **可能已失效**（账号被删/停用）：本方法不做存在性校验，
+   *    消费方按「找不到就原样」处理（见 `rotateFromPreferred`）。
+   */
+  preferredRotationFor(provider: string, sessionId: string | undefined): string | undefined {
+    this.ensureLoaded()
+    if (provider.length === 0) return undefined
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
+    const entry = this.preferredRotationCache[provider]?.[sessionId]
+    if (entry === undefined) return undefined
+
+    /**
+     * ⚠️ **只数「启用」账号**（与下拉框、`account.getRotation` 同口径）。
+     *    停用账号在 UI 上根本不出现，若把它算进位次会让两边错位。
+     */
+    const enabled = this.readAccounts()
+      .filter((a) => a.provider === provider && a.enabled !== false)
+
+    /**
+     * ## ⚠️ 三种历史格式都要认（任一崩掉都是「读偏好直接失败」）
+     *
+     * | 形态 | 来源 | `in` 运算符安全吗 |
+     * |---|---|---|
+     * | 裸字符串 `"acc-id"` | 本功能最早那版 | ❌ **会抛 TypeError** |
+     * | `{ accountId, at }` | 早期版本 | ✅ |
+     * | `{ position, at }` | 本版起 | ✅ |
+     *
+     * ⚠️ **真实缺陷（2026-11-10）**：原写 `'accountId' in entry`，遇到裸字符串
+     *    直接抛 `TypeError: Cannot use 'in' operator to search for 'position' in …`
+     *    ⇒ 读偏好失败 ⇒ 下拉框**永远显示「默认」**（用户报障的正是这个）。
+     * ⚠️ `sanitizePreferredRotation` 会**原样保留**裸字符串（不转换），
+     *    因为它的注释说「补 `at = 0`」—— 但那是**对象**形态，字符串那支没转换。
+     *    ⇒ 这里必须自己判 `typeof entry === 'string'`。
+     */
+    // ① 裸字符串（最老格式）：直接当 accountId
+    if (typeof entry === 'string') {
+      return entry.length > 0 ? entry : undefined
+    }
+    // ② 旧对象格式 `{ accountId, at }`：仍跟随该账号
+    if (typeof entry === 'object' && entry !== null && 'accountId' in entry) {
+      return entry.accountId.length > 0 ? entry.accountId : undefined
+    }
+    /**
+     * 新格式：**位次 → 当前账号**（用户 2026-11-10 要求「跟随位次」）。
+     *
+     * ⚠️ 三条边界**全部回落默认**，绝不 clamp —— clamp 会在账号变少时
+     *    **静默**把设置挪到别的号上，而「回落默认」至少是用户能理解的行为。
+     */
+    const index = entry.position - 1
+    if (index < 0 || index >= enabled.length) return undefined
+    return enabled[index]!.id
+  }
+
+  /**
+   * 写入「轮换起点」；`accountId` 传 `null` = 恢复默认起点。
+   *
+   * ⚠️ 与 {@link setStrictManualOrder} 同款：走同一条写队列（`queueStoreSave`），
+   * 不能自己 `store.save(...)` —— 那会与账号/黑名单的写入乱序覆盖。
+   * ⚠️ 稀疏表：`null` 时**删键**，整层空了连 provider 层一起删
+   *    （与 `sanitizePreferredRotation`「空层不保留」对称）。
+   */
+  async setPreferredRotation(
+    provider: string,
+    sessionId: string,
+    position: number | null,
+  ): Promise<void> {
+    this.ensureLoaded()
+    if (provider.length === 0 || sessionId.length === 0) return
+    // ⚠️ 位次必须是正整数（1-based）；`null` = 恢复默认
+    if (position !== null && (!Number.isInteger(position) || position < 1)) return
+    const current = this.preferredRotationCache[provider]?.[sessionId]
+    const currentPosition = typeof current === 'object' && current !== null && 'position' in current
+      ? current.position
+      : null
+    if (position === currentPosition) return
+    const next: PreferredRotationMap = { ...this.preferredRotationCache }
+    const sessions = { ...(next[provider] ?? {}) }
+    // ⚠️ 写入时**带上 at**：淘汰按它排序（见 `prunePreferredRotation`）。
+    if (position === null) delete sessions[sessionId]
+    else sessions[sessionId] = { position, at: Date.now() }
+    if (Object.keys(sessions).length > 0) next[provider] = sessions
+    else delete next[provider]
+    this.preferredRotationCache = sanitizePreferredRotation(next)
+    this.loaded = true
+    if (this.store.kind === 'memory') {
+      this.ctx.logger?.warn?.('[jet-hub] 无持久化后端，轮换起点仅本次会话有效')
+      return
+    }
+    await this.queueStoreSave()
+  }
   /**
    * 「面板入口」的当前取值：Jet Hub 的唯一入口位置。
    *
@@ -2078,6 +2287,19 @@ export class AccountPool {
     try {
       await this.ctx.credentials.unset(credentialRef(entry.credentialRef))
     } catch { /* 凭据可能已被删除 */ }
+    /**
+     * Qoder 的网页会话 Cookie 与领取记录存在独立条目里，随账号一并清理。
+     *
+     * ⚠️⚠️ **后缀必须走 `qoderWebRefName()`，不许在这里内联 `${ref}_web`**
+     * （2026-11-14 对抗审计 P2-⑥；本仓红线「同一判据只留一份实现」）：两处各拼一次
+     * 时，将来改命名规则（比如加版本后缀）会只改一处 ⇒ 删号时**漏清 Cookie**，
+     * 而漏清是**静默**的（没人看得到凭据库里多了一条能登录官网的会话）。
+     */
+    if (entry.provider === 'qoder' || entry.provider === 'qodercn') {
+      try {
+        await this.ctx.credentials.unset(credentialRef(qoderWebRefName(entry.credentialRef)))
+      } catch { /* 本就不存在 */ }
+    }
     // ⚠ **必须重新读一次**（真实缺陷，审查发现）：`credentials.unset` 会挂起若干
     // 微任务/IO，期间并发的 `addAccount` 已经把新条目写进 `this.cache` 与磁盘。
     // 若此时拿 `await` **之前**的快照做 filter 再整体写回，那个新账号会被静默丢失
@@ -2574,6 +2796,13 @@ export class AccountPool {
     provider: string,
     modelId: string,
     excludeAccountIds?: ReadonlySet<string>,
+    /**
+     * 「轮换起点」：本会话指定的起始账号 id（可选；`undefined` = 默认起点）。
+     *
+     * ⚠️ **只旋转，不增删** —— 它不可用时仍会选中别的号（`tried` 循环照旧）。
+     * ⚠️ 本路径**没有余额档位**（候选已过 enabled / 封禁 / 限流）⇒ 纯旋转即可。
+     */
+    rotationStartId?: string,
   ): Promise<{ entry: ProviderAccountEntry; credential: TCredential } | null> {
     const candidates = this.candidateAccounts(provider, modelId, excludeAccountIds)
     if (candidates.length === 0) return null
@@ -2587,7 +2816,10 @@ export class AccountPool {
     //
     // 注意 candidates 来自 readAccounts() 的 filter，而 filter 保持原数组
     // 顺序，故这里天然就是手动顺序，无需任何排序。
-    return await this.resolveFirstCredential<TCredential>(provider, candidates)
+    return await this.resolveFirstCredential<TCredential>(
+      provider,
+      rotateFromAccountId(candidates, rotationStartId),
+    )
   }
 
   /**
@@ -2812,6 +3044,35 @@ export class AccountPool {
    * 时刻，而过期的标记由 {@link sweepExpiredRateLimits} 清理。
    */
   async updateModelRateLimit(accountId: string, modelId: string, resetAtMs: number): Promise<void> {
+    /**
+     * ⚠️⚠️ **模型 id 必须归一化（trim）后再落库**（真实缺陷，真机 state.json 实测）。
+     *
+     * 现场（本机 `~/.dsh/jet-hub/state.json`，两条 Raccoon 账号逐字如此）：
+     * ```
+     * "modelRateLimits": { "sn-deepseek-v4-1-flash-1017\t": 1793527493342 }
+     *                               ↑ 尾随一个制表符
+     * ```
+     * 而 Adapter 实际请求用的模型 id 是 `sn-deepseek-v4-1-flash-1017`（无 `\t`）。
+     *
+     * ## 两个后果，都不报错
+     *
+     * 1. **标记永不命中**：`candidateAccounts` 按 `a.modelRateLimits[modelId]` 取值，
+     *    键多了个 `\t` ⇒ 恒 `undefined` ⇒ 该账号**永远不会因为限流被过滤**。
+     *    实测形态正是「额度轮不完」：撞了 429 也照样被选中，下次再撞。
+     * 2. **永久垃圾键**：`sweepExpiredRateLimits` 只清**过期**的条目，而这个键的
+     *    值是真值（未过期时不清）⇒ 它会一直躺在文档里，直到账号被删。
+     *
+     * ## 为什么修在**写入侧的一处**、而不是读取侧兜底
+     *
+     * 读取侧有两处（`sanitizeModelRateLimits` 与 `candidateAccounts` 的直读），
+     * 而写入侧只有本方法一个收口点 —— 修一处即可覆盖全部调用方，且**不会**
+     * 让「文档里已有的脏键」继续参与比较（trim 后写入的是干净键）。
+     *
+     * ⚠️ 脏键本身不会被本方法删除（那是 `sanitizeModelRateLimits` 的职责，
+     *    且它必须在**读到**时才清 —— 直接删会让「谁删的」无从追查）。两者
+     *    合起来的效果：新标记干净，老脏键在下次落盘规范化时消失。
+     */
+    const normalizedModelId = modelId.trim()
     const accounts = this.readAccounts()
     const idx = accounts.findIndex(a => a.id === accountId)
     if (idx === -1) {
@@ -2836,12 +3097,12 @@ export class AccountPool {
     // 都恒为 false（该模型被永久限流、sweep 也清不掉）。
     if (!isValidResetAtMs(resetAtMs)) {
       this.ctx.logger?.warn?.(
-        `[jet-hub] updateModelRateLimit: 账号 ${accountId} 模型 ${modelId} 收到无效的解禁时刻 `
+        `[jet-hub] updateModelRateLimit: 账号 ${accountId} 模型 ${normalizedModelId} 收到无效的解禁时刻 `
         + `${String(resetAtMs)}（须为 0 < v ≤ ${MAX_DATE_MS} 的有限毫秒时间戳），已忽略`,
       )
       return
     }
-    const current = accounts[idx]!.modelRateLimits?.[modelId]
+    const current = accounts[idx]!.modelRateLimits?.[normalizedModelId]
     /**
      * ★ **认领该键**（见 {@link expiryMarkedKeys} 的长注释）：适配器为某
      * (账号, 模型) 写过标记 ⇒ 这份证据来自**一次真实失败的请求**，
@@ -2851,7 +3112,7 @@ export class AccountPool {
      * ⚠️ 放在有效性校验**之后**：无效时刻会被上面拒绝（不写盘），
      * 那种情况下不该认领任何东西。
      */
-    this.expiryMarkedKeys.delete(exhaustedKey(accountId, modelId))
+    this.expiryMarkedKeys.delete(exhaustedKey(accountId, normalizedModelId))
     // ⚠️ 判据用 `>=`：相等时无需写盘（省一次 IO），语义上也无差别。
     // ⚠️ 现值也走同一谓词：**池里可能存在历史遗留的坏值**（本次修复前导入的
     //    `1e308` 已经躺在磁盘上）—— 此时 `isValidResetAtMs(current)` 为 false，
@@ -2861,7 +3122,7 @@ export class AccountPool {
     const markerUnchanged = currentValid && current >= resetAtMs
     if (markerUnchanged) {
       this.ctx.logger?.info?.(
-        `[jet-hub] updateModelRateLimit: 账号 ${accountId} 模型 ${modelId} 已有更长的限流标记 `
+        `[jet-hub] updateModelRateLimit: 账号 ${accountId} 模型 ${normalizedModelId} 已有更长的限流标记 `
         + `(${new Date(current).toISOString()} ≥ ${new Date(resetAtMs).toISOString()})，本次不覆盖`,
       )
     }
@@ -2870,7 +3131,7 @@ export class AccountPool {
     let next = [...accounts]
     if (!markerUnchanged) {
       const entry = { ...next[idx]! }
-      entry.modelRateLimits = { ...entry.modelRateLimits, [modelId]: resetAtMs }
+      entry.modelRateLimits = { ...entry.modelRateLimits, [normalizedModelId]: resetAtMs }
       next[idx] = entry
     }
 
@@ -2910,7 +3171,7 @@ export class AccountPool {
     await this.writeAccounts(next)
 
     this.ctx.logger?.info?.(
-      `[jet-hub] 已记录限流: 账号 ${accountId} 模型 ${modelId} 重置于 ${new Date(resetAtMs).toISOString()}`
+      `[jet-hub] 已记录限流: 账号 ${accountId} 模型 ${normalizedModelId} 重置于 ${new Date(resetAtMs).toISOString()}`
       + (sank ? '（已沉到本 provider 末尾，解禁后不再抢占首位）' : ''),
     )
   }

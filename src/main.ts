@@ -21,6 +21,28 @@ import { buildRelayFor } from './providers/build.js'
 import { lanAddresses } from './core/net.js'
 
 async function main(): Promise<void> {
+  /**
+   * **Qoder 排队策略默认用 `visible`**（2026-11-15，vendor 同步后发现）。
+   *
+   * 上游 `a5b3cd1 → 83dd5e7` 给 qoder 加了「模型级排队」处理（业务码 10605），
+   * 默认档 `wait` 的行为是：**内部静默等待最长 30 分钟，期间一个字节都不发**。
+   * 对网关这种「客户端有 60~120 秒超时」的场景，表现就是**连接建立了但什么都
+   * 不回、最后超时** —— 与死机无法区分（实测：直连 3904 的 `/v1/models` 正常，
+   * 但 chat 请求 http 000）。
+   *
+   * `visible` 档在等待期间**分片吐空 text-delta 心跳**，空串不改正文，只让 SSE
+   * 通道持续有字节 ⇒ 客户端与中间层不会把「排队中」误判成卡死。
+   *
+   * ⚠️ **不选 `fast`**：那会立刻抛 QUEUE 错误，把「等还是换模型」推给客户端。
+   *    我们的聚合端点是**显式指定 `provider/model`**、没有候选表可切，
+   *    `fast` 只会让用户看到「一调就失败」。
+   *
+   * ⚠️ 用户仍可用同名环境变量覆盖（三档：`wait` / `visible` / `fast`）。
+   */
+  if (process.env.DSH_QODER_QUEUE_WAIT_MODE === undefined) {
+    process.env.DSH_QODER_QUEUE_WAIT_MODE = 'visible'
+  }
+
   const config = await loadConfig()
   if (process.env.GATEWAY_PORT !== undefined) {
     const port = Number(process.env.GATEWAY_PORT)

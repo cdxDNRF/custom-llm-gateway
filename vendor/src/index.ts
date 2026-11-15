@@ -38,6 +38,7 @@ import type { CarrierOutcome } from './captcha-carrier.js'
 import { AccountPool, allAccountsRateLimitedForModel } from './account-pool.js'
 import { geminiFetchForAccount, setGeminiProxyPool } from './gemini-proxy.js'
 import { qoderFetchForAccount, setQoderProxyPool } from './qoder-proxy.js'
+import { qoderTrafficGuardEnabled } from './qoder-traffic-guard.js'
 import { foldReasonErrors } from './locked-error-text.js'
 import { MultiAccountRefreshScheduler } from './refresh-scheduler.js'
 import { hasLegacyNamespaceRegistration, settingsOf, suppressAutoSettingsPage } from './settings-compat.js'
@@ -62,6 +63,8 @@ import { QODER, QODER_CN } from './qoder-product.js'
 import { TRAE } from './trae-product.js'
 import { CLINE } from './cline-product.js'
 import { configureDeadModelStore, withDeadModelPruning } from './dead-model-store.js'
+import { configureStrongestReasoningEnabled } from './reasoning-default.js'
+import { createReasoningPreferenceStore } from './reasoning-preferences.js'
 import type { CodeArtsCredential, BuddyCredential } from './types.js'
 import type { LobsteraiCredential } from './lobsterai.js'
 // 「锁定永久积分」的余额分档需要各家的余额查询函数：分档判据
@@ -198,6 +201,14 @@ import { ModelscopeAuth } from './modelscope-auth.js'
 import { ModelscopeAdapter, registerModelscopeLlm } from './modelscope-adapter.js'
 import { MODELSCOPE } from './modelscope-product.js'
 import { modelscopeModelsUrl, modelscopeHeaders, type ModelscopeCredential } from './modelscope.js'
+// 腾讯 Marvis（2026-11-09）。OpenAI 兼容 + OAuth 授权码（QQ / 微信），
+// 目录**只有**一条（上行槽位 `deepseek-v4-pro-external`；上游无目录端点），
+// 余额与推理同一个 host。
+// 见 `src/marvis-product.ts` / `src/marvis-adapter.ts` 模块头。
+import { MarvisAuth } from './marvis-auth.js'
+import { MarvisAdapter, registerMarvisLlm, type MarvisSlot } from './marvis-adapter.js'
+import { MARVIS } from './marvis-product.js'
+import { parseMarvisCredential, type MarvisCredential } from './marvis.js'
 // ⚠️ **本 fork 独有**的 provider（上游 rc.11 仍无 qiniu）。七牛云 AI 与 modelscope
 // **同格**：OpenAI 兼容 + 长期有效的静态 API Key（无 refresh、无余额端点），
 // 故整套实现是 modelscope 范式的镜像。见 `src/qiniu-product.ts` 模块头的出处表。
@@ -708,24 +719,26 @@ export const probeById: Record<string, NonNullable<ProviderRuntime['probe']>> = 
     //    的取号权威本来就是那个回调（推理通道按 `activeAccountId` 现取、原生
     //    搜索也走它），为探测再造一个 override 字段会让两条路分叉。
     //    探测只有这一个账号 ⇒ 回调恒返回它，与生产语义一致。
-    createProbeAdapter: (ref, credential, entry) => new QoderAdapter({
+    createProbeAdapter: (ref, credential, entry, options) => new QoderAdapter({
       credentialRef: credentialRef(ref),
       resolveCredential: async () => credential as QoderCredential,
       refresh: async () => {},
       product: QODER,
       fetchFor: qoderFetchForAccount,
       currentAccountId: () => entry?.id ?? '',
+      trafficGuardEnabled: () => options?.qoderTrafficGuardEnabled ?? qoderTrafficGuardEnabled(),
     }),
   },
   qodercn: {
     // 同上：两站共用同一个适配器类，只换 product。
-    createProbeAdapter: (ref, credential, entry) => new QoderAdapter({
+    createProbeAdapter: (ref, credential, entry, options) => new QoderAdapter({
       credentialRef: credentialRef(ref),
       resolveCredential: async () => credential as QoderCredential,
       refresh: async () => {},
       product: QODER_CN,
       fetchFor: qoderFetchForAccount,
       currentAccountId: () => entry?.id ?? '',
+      trafficGuardEnabled: () => options?.qoderTrafficGuardEnabled ?? qoderTrafficGuardEnabled(),
     }),
   },
   // Cline → WorkOS 凭据 + 自己的端点。
@@ -813,6 +826,20 @@ export const probeById: Record<string, NonNullable<ProviderRuntime['probe']>> = 
         apiKey: (credential as BaizhiCredential).access_token,
       }],
       product: BAIZHI,
+    }),
+  },
+  // 腾讯 Marvis（2026-11-09）—— OAuth 凭据（QQ / 微信），探测只喂**这一份**。
+  //
+  // ⚠️ 必须**单独一条**：`probeById` 按 provider id 取工厂，漏了这一条 ⇒
+  //    「重测」按钮点了没反应（查不到就直接回「不支持探测」，全程静默），
+  //    而 Marvis 没有 `rateLimit: false` 豁免 ⇒ 按钮**一定**会渲染。
+  // ⚠️ 不传 `warn` / `accountPool`：`probeById` 是**模块级**常量（在 `apply()`
+  //    之前求值），此处没有 `ctx`、也没有池 ⇒ 不会写任何限流标记。
+  marvis: {
+    createProbeAdapter: (ref, credential) => new MarvisAdapter({
+      credentialRef: credentialRef(ref),
+      slots: async () => [{ id: MARVIS.id, credential: credential as MarvisCredential }],
+      product: MARVIS,
     }),
   },
   // ZCode（智谱）→ Anthropic Messages 体 + 阿里云 captcha 参数。
@@ -1258,6 +1285,19 @@ export function apply(ctx: Context): void {
   // `registerAdapterIdempotent` 注册时就会包装上剔除逻辑（见该函数注释）。
   configureDeadModelStore(ctx)
 
+  /**
+   * 「默认取最强思考档」开关（2026-11-11 用户功能，见 `reasoning-default.ts`）。
+   *
+   * ⚠️ **必须在这里接线，且早于任何 `registerXxxLlm`**：偏好是**每次请求现读**
+   * 的（回调形式），接线本身只是一次赋值，但放在注册之前能让「启动瞬间就有
+   * 模型请求」（标题生成等）也读到正确值。
+   *
+   * ⚠️ 偏好读的是 `ctx.logger` 与同一份 home 解析 —— 与账号池 / 徽标偏好
+   * 共用 `resolveJetHubHome`，几份文档永远落在同一目录。
+   */
+  const reasoningPreferences = createReasoningPreferenceStore(ctx)
+  configureStrongestReasoningEnabled(() => reasoningPreferences.load())
+
   // ===== Token 账本持久化（第 2 期 · 日聚合落盘）=====
   //
   // ⚠️ 账本本体是模块级单例（`token-ledger.ts`），没有 ctx 可拿 —— 故在启动时
@@ -1310,7 +1350,7 @@ export function apply(ctx: Context): void {
   // 与 buddy / workbuddy / lobsterai / qoder / trae 的既有做法一致。
   const codearts = registerCodeArtsLlm(ctx, {
     credentialRef: credentialRef(CODEARTS_CREDENTIAL_REF),
-    resolveCredential: async () => {
+    resolveCredential: async (modelId?: string, sessionId?: string) => {
       // CodeArts **只认账号池**，与其余五个 provider 一致。
       //
       // ⚠️ 早期它额外支持「单凭据模式」（`CODEARTS_ACCESS_TOKEN`）：登录后把凭据
@@ -1320,7 +1360,23 @@ export function apply(ctx: Context): void {
       //
       // 这里仍保留 `credentialRef` 选项，仅为满足适配器契约与报错文案
       // （其余 provider 同样传各自的默认 ref，但都不再作为回退来源）。
-      const available = await pool.getAvailableAccount<CodeArtsCredential>('codearts', '')
+      // ⚠️⚠️ 「轮换起点」必须在这里解析成具体账号 id（PR #59 正向审计 P1-b）：
+      // codearts 原先**完全不认起点** —— 面板渲染下拉框、`account.setRotation`
+      // 落盘与回读都成功，但选号层从不读它，功能**静默失效且零报错**
+      //（适配器签名少一个参数，tsc 因函数参数逆变也不报）。
+      const rotationStartId = sessionId === undefined
+        ? undefined
+        : pool.preferredRotationFor('codearts', sessionId)
+      // WARN modelId 恒传空串：codearts 刻意不做模型级限流（见
+      // ratelimit-misreport-behavior.spec.ts 的「已知例外」一节）。PR #59 顺手
+      // 写成 modelId ?? '' 会让它开始按模型过滤 —— 症状是「限流标记把账号
+      // 筛空 ⇒ 取不到号 ⇒ 误报未登录」，正是该 spec 明写要防的第 13 个受害者。
+      const available = await pool.getAvailableAccount<CodeArtsCredential>(
+        'codearts',
+        '',
+        undefined,
+        rotationStartId,
+      )
       return available?.credential
     },
     // 续期按**账号池里的具体账号**走：`refreshAccountCredential` 读写的是
@@ -2165,12 +2221,18 @@ export function apply(ctx: Context): void {
            * 于是把凭据与组织码两条**降级为「原因不明确时」的兜底**，并点明
            * 403/405 这一格的正确动作（不要重登）。
            *
-           * ⚠️⚠️⚠️ **别再断言「境外出口」**（2026-11-04 七审更正）：完整出口矩阵
-           * （10 组，含 Clash 全退出的真境内家宽）实测国内站对**所有**出口回 403、
-           * 国际站回 405，而第三方境外代理能 200 ⇒ 「地区封锁」已被证伪，真因是
-           * 「本机这条出口被上游网关按 IP 段 / 网络环境拒掉」，插件无法辨别、
-           * 也不能绕过。⇒ 文案只说已实测的事：网关层拒绝、不是凭据问题、
-           * 直连与多个代理出口都无效，再往上只能换网络环境或等服务方放行。
+           * ⚠️⚠️⚠️ **归因已被真机推翻三次**（2026-11-04 七审 + 2026-11-08 IKTPRV）：
+           * ①「境外出口」被完整出口矩阵证伪；②该矩阵又把结论推到「本机这条出口被
+           * 网关按 IP 段拒掉」；③**但那份矩阵只变出口、UA 恒为旧常量**
+           * （`Chrome/141.0.0.0 Safari/537.36`）⇒ 无法把两者分开。2026-11-08 的
+           * 对照是同一出口、同一时刻只改 UA：国际站匿名 / 假 Bearer / **真实 JWT +
+           * 组织码**三种都 **405**，换成真实 build 号立刻 **200**
+           * （积分 / 目录 / 聊天三条腿全过）⇒ **国际站的 403/405 是本插件自己的 UA
+           * 命中阿里 WAF 黑名单**，「改出口 / 设直连」对它是**反向指路**。
+           * ⚠️ 国内站（火山）是另一层（速率 / 瞬时封禁，约 10 分钟恢复），两站
+           * **不可合并归因**。
+           * ⇒ 文案的**第一出手动作**必须是「升级插件」（旧版 UA 在名单上，升级即好），
+           * 直连与换网络降级为「升级后仍如此」的兜底。
            */
           + '⚠️ 处理顺序：括号里的原因**来自余额接口本身**，请先按它办 —— '
           + '若写的是 HTTP 403 / 405 或网络异常，那是**上游网关（WAF）拒绝了本机请求**，'
@@ -2178,9 +2240,14 @@ export function apply(ctx: Context): void {
           //    真机上海外出口下**国内站回 403、国际站回 405**（2026-11-04 取证），
           //    本档是两站共用的（`magicrewLockedError('超级麦吉')` / `…('MagiCrew (国际版)')`），
           //    只写 403 会让国际站用户在锁定态看到与卡片上不符的码、以为说的是另一件事。
-          + `不是凭据问题、也不是积分用尽（真机实测直连与多个代理出口都回 403 / 405，`
-          + '可先在代理软件里给该站点加一条直连规则再试一次，仍不行就换一个网络环境'
-          + '（如手机热点）重试；持续如此只能等服务方放行），**不用重新登录**。'
+          + `不是凭据问题、也不是积分用尽（旧版实测直连与多个代理出口都回 403 / 405，`
+          + '但那份矩阵只变出口、UA 恒为旧常量）——'
+          // ⚠️ 第一出手动作必须是「升级插件」（2026-11-08 IKTPRV）：旧版 UA 命中黑名单，
+          //    升级即好；反过来先把用户引去改代理是**反向指路**。
+          + '**第一步是升级本插件到最新版**（旧版硬编码的浏览器 UA 已被上游列入黑名单，'
+          + '会整站 405）；升级后仍如此，再在代理软件里给该站点加一条直连规则试一次，'
+          + '最后才考虑换网络环境（如手机热点）重试；持续如此只能等服务方放行），'
+          + '**不用重新登录**。'
           + `原因不明确时，再在 Jet Hub 的 ${displayName} 面板检查凭据是否失效`
           + '（本家的推理凭据是定期轮换的 `mgw_` key，JWT 过期后需要重新登录）；'
           // ⚠️ 点名 `organizationCode` 是可诊断性的唯一出路：`fetchMagicrewBalance`
@@ -2726,6 +2793,7 @@ export function apply(ctx: Context): void {
     fetchRemoteModels: () => qoder.fetchModels(pool),
     // 额度受限时标记「本次实际使用的账号」（理由见 `activeQoderAccountId` 注释）。
     currentAccountId: () => activeQoderAccountId.get(QODER.id),
+    trafficGuardEnabled: () => pool.qoderTrafficGuardEnabled(QODER.id),
     // ⚠️ **推理通道也必须走该账号的出口代理**（真实报障 2026-10-21）：
     //    国际版整站被 SNI 阻断，实测推理同样 10.7s `TRANSPORT: fetch failed`
     //    ⇒ 只接余额不接推理的话，面板显示正常但一发请求就超时。
@@ -2807,6 +2875,7 @@ export function apply(ctx: Context): void {
     // ⚠️ 取「**本次实际使用**的账号」而非池里默认那一个：池的默认账号可能与之
     // 不同（例如本账号被限流、池已切到别的账号），标错就会让标记落在无辜账号上。
     currentAccountId: () => activeQoderAccountId.get(QODER_CN.id),
+    trafficGuardEnabled: () => pool.qoderTrafficGuardEnabled(QODER_CN.id),
     // 同国际版：推理通道也要走该账号的出口代理（两站共用同一个适配器类）。
     fetchFor: qoderFetchForAccount,
   })
@@ -4094,6 +4163,55 @@ export function apply(ctx: Context): void {
   // 故这里**不需要**再 ctx.provide('astudioAuth' / 'astudioLlm')。
   // 不注册斜杠命令：入口在 Jet Hub 的 AStudio 面板。
   const astudio = new AstudioAuth(ctx)
+  // ===== 腾讯 Marvis（2026-11-09）=====
+  //
+  // 形态：OpenAI 兼容（`/v1/chat/completions`）+ OAuth 授权码（QQ / 微信）。
+  // 目录**只有一条**（上行槽位 `deepseek-v4-pro-external`，见 `src/marvis-product.ts`；
+  // 上游无目录端点 ⇒ 静态兜底）。
+  //
+  // ⚠️ 与 modelscope / qiniu 的槽制同形：`slots()` 由**接线层**解析，适配器
+  //    不直接读凭据库。区别只在槽里装的是 `MarvisCredential`（要放进请求头
+  //    与 `Marvis-Ext` 指纹串），而不是裸 API Key。
+  //
+  // ⚠️ **不要**给模型网关加 UAL 签名头（`Ual-Access-Signature` 等）：
+  //    实测加了会 403 → 被归一成 401「登录态过期」。签名只属于 `/v3/*` 业务
+  //    接口，见 `src/marvis.ts` 的 `businessHeaders` 注释。
+  const marvisAuth = new MarvisAuth(ctx)
+  const marvisAdapter = registerMarvisLlm(ctx, {
+    // 单凭据回退 ref：池里没有 marvis 账号时用它（与其余 provider 同约定）。
+    credentialRef: credentialRef(MARVIS.defaultCredentialRef),
+    slots: async (modelId?: string): Promise<readonly MarvisSlot[]> => {
+      const entries = await pool.listAccounts(MARVIS.id)
+      const usable = await Promise.all(entries.map(async (entry) => {
+        // 与其余 provider 同款：停用账号不参与自动选号。
+        if (!entry.enabled) return undefined
+        // ⚠️ 模型级限流标记：`modelId` 缺省时**不查**（目录路径刻意不传，
+        //    传了会让被限流的账号把整个目录拖空）。
+        if (modelId !== undefined && modelId.length > 0) {
+          const resetAt = entry.modelRateLimits?.[modelId]
+          if (typeof resetAt === 'number' && resetAt > Date.now()) return undefined
+        }
+        const resolved = await ctx.credentials.resolve(credentialRef(entry.credentialRef))
+        if (!resolved) return undefined
+        const credential = parseMarvisCredential(resolved.value)
+        if (credential === undefined) return undefined
+        return { id: entry.id, credential }
+      }))
+      return usable.filter((slot): slot is MarvisSlot => slot !== undefined)
+    },
+    accountPool: pool,
+    product: MARVIS,
+    // 限流标记的**写入端**（缺了它 `slots()` 里的读端是死代码，适配器里的
+    // `markLimited?.()` 也恒为 no-op ⇒ 429 之后永远重打同一个号）。
+    markLimited: async (slotId, modelId, resetAtMs) => {
+      await pool.updateModelRateLimit(slotId, modelId, resetAtMs)
+    },
+    // ⚠️ 换号/风控/上游故障时适配器会 `warn?.(...)`（2026-11-09 评审 I5）：
+    //    不传这一格时，生产里每次「换下一个账号」都**零日志** —— 用户报障
+    //    「偶发失败」时无法判断是哪个号被换掉了、为什么。本仓其余 13 处同款。
+    warn: (message) => ctx.logger?.warn?.(message),
+    readImage: makeReadImage(ctx),
+  })
   // 超级麦吉（Magicrew 国内站，2026-10-29）。MagicrewAuth 构造时自 provide（服务名 magicrewAuth）。
   const magicrewAuth = new MagicrewAuth(ctx)
   /**
@@ -6060,6 +6178,9 @@ async function fetchBalanceReading(
     //    退化到 `llm.listModels`（已按黑名单过滤）⇒ 「关闭整个 provider」时
     //    漏写黑名单 ⇒ 出现「provider 显示已关闭、模型却仍可选用」的矛盾态。
     modelscope: pruned(MODELSCOPE.id, modelscopeAdapter),
+    // ⚠️ 腾讯 Marvis（2026-11-09）：必须进这张表，理由与 modelscope / qiniu
+    //    逐条相同（`provider.status` 的「已关闭」判据读的是不套黑名单的全量目录）。
+    marvis: pruned(MARVIS.id, marvisAdapter),
     // ⚠️ **本 fork 独有**（qiniu，2026-10-29）。必须进这张表，理由与 modelscope
     //    逐条相同：`provider.status` 的「已关闭」判据是 `total > 0 &&
     //    disabled === total`，读的是 `listAllModels()` 那份**不套黑名单**的全量
@@ -6481,6 +6602,10 @@ async function fetchBalanceReading(
       //    续期 / 积分 / 探测三条链路全部**静默失效**（`provider-runtime.ts`
       //    的注册表是按本数组逐个 `registerProviderRuntime` 建的）。
       ['baizhi', baizhi],
+      // ⚠️ 腾讯 Marvis（2026-11-09）：必须**单独一行**。漏加 = 它不进注册表
+      //    ⇒ 续期 / 积分 / 探测三条链路全部**静默失效**。
+      //    ⚠️ 位置：必须在 `['magicrew', …]` 之前（与 registry 声明序一致）。
+      ['marvis', marvisAuth],
       // ⚠️ 超级麦吉（Magicrew，2026-10-29）：值必须是 `registerJetHubRpc` 的
       //    `auths.magicrew` 是**同一个对象**，否则守卫用例布在该实例上的 spy
       //    收不到本循环的调用（本仓库复发过 6 次）。
@@ -6698,6 +6823,10 @@ async function fetchBalanceReading(
     //    registry 数组里 `['magicrew', magicrewAuth]` 的**同一个实例**，否则
     //    `provider-runtime-wiring.spec.ts` 布在该实例上的 spy 收不到调用。
     magicrew: magicrewAuth,
+    // ⚠️ 腾讯 Marvis（2026-11-09）：值必须是上面 registry 数组里
+    //    `['marvis', marvisAuth]` 的**同一个实例**，否则 spec 布在该实例上的
+    //    spy 收不到调用（本仓库复发过 6 次）。
+    marvis: marvisAuth,
     // ⚠️ MagiCrew 国际站（2026-11-01）：必须与上面 `['magicrewintl', magicrewIntlAuth]`
     //    是**同一个实例**，否则 spec 布在该实例上的 spy 收不到调用。
     magicrewintl: magicrewIntlAuth,

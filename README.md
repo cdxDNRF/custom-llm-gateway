@@ -128,7 +128,7 @@ http://127.0.0.1:8790/ 提供：
 
 ## 已支持供应商
 
-共 **18 家**已接线（代码在 `src/providers/`），端口固定如下。「默认」列是首次启动时的
+共 **19 家**已接线（代码在 `src/providers/`），端口固定如下。「默认」列是首次启动时的
 开关状态，可在 Web 控制台逐家开关（`config.json` 的 `providers.<id>.enabled`）。
 
 | id | 显示名 | 端口 | 默认 | 登录 | 签到 | 积分 | 协议 |
@@ -149,8 +149,9 @@ http://127.0.0.1:8790/ 提供：
 | `opencode` | OpenCode (Zen) | 3914 | 关 | ✅ | — | — | OpenAI 兼容 |
 | `accio` | Accio (阿里) | 3915 | 关 | ✅ | — | ✅ | OpenAI 兼容 |
 | `officeace` | OfficeAce (华为云) | 3916 | 关 | ✅ | — | — | OpenAI 兼容 |
-| `build` | AI Studio Build | 3917 | 关 | ✅ | — | — | WebSocket 中继 |
-| `aistudio` | 讯飞 AStudio | 3918 | 关 | ✅ | — | — | OpenAI 兼容 |
+| `build` | AI Studio Build | 3917 | 关 | ✅ | — | — | WebSocket 中继（**上游已停用，界面隐藏**）|
+| `aistudio` | AI Studio (API Key) | 3918 | 关 | ✅ | — | — | OpenAI 兼容 |
+| `vertex` | Vertex AI (GCP) | 3919 | 关 | ✅ | — | — | OpenAI 兼容（`/endpoints/openapi`）|
 
 ¹ WorkBuddy 国际版后端不提供签到接口（vendor 的 `credits.ts` 有实测证据）。
 

@@ -448,6 +448,22 @@ export interface GeminiModelEntry {
   readonly supportsImage: boolean
   readonly effortOptions?: readonly string[]
   readonly defaultEffort?: string
+  /**
+   * **该模型族是否必须带档位后缀**（本仓库扩展，见 `geminiModelSpec`）。
+   *
+   * ⚠️ 上游对 `gemini-3.8-flash` / `claude-opus-5-5` 这些族**只认带后缀的名字**
+   * （裸名 404），对 `gemini-3-flash` / `gemini-2.5-*` 则只认裸名。
+   * 由探测阶段实测写回，`geminiModelSpec` 据此决定要不要拼 `-${tier}`。
+   */
+  readonly needsEffortSuffix?: boolean
+  /**
+   * **固定档位**（本仓库扩展）：非空时忽略外部 `effort`，恒用该档。
+   *
+   * 用于「档位已写进模型名」的条目（历史上展开成 12 条时的形态）。
+   * 现在目录回退成「一族一条 + 档位下拉」，该字段通常为 undefined，
+   * 但适配器仍需读取（旧缓存兼容）。
+   */
+  readonly pinnedTier?: 'low' | 'medium' | 'high'
 }
 
 /**
