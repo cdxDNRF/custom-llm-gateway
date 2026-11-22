@@ -829,7 +829,7 @@ export async function createGeminiProvider(
   const { GeminiAuth } = await import('../../vendor/src/gemini-auth.js')
   const { GeminiAdapter } = await import('../../vendor/src/gemini-adapter.js')
   const { GEMINI } = await import('../../vendor/src/gemini.js')
-  const { fetchGeminiCreditBalance } = await import('../../vendor/src/gemini-credits.js')
+  const { clearGeminiCreditCache, fetchGeminiCreditBalance } = await import('../../vendor/src/gemini-credits.js')
   // ⚠️ 必须在构造 Auth **之前**注入：`geminiClientId()` 只认环境变量。
   const { configured: geminiConfigured } = await loadGeminiOAuthCredentials(dataDir)
   if (!geminiConfigured) {
@@ -951,6 +951,7 @@ export async function createGeminiProvider(
     },
     refreshAll: async () => {
       await auth.refreshAll(pool)
+      clearGeminiCreditCache()
     },
 
     /**
@@ -989,7 +990,16 @@ export async function createGeminiProvider(
           got = true
           if (result.balance === null) {
             // 未授权/查不到：如实记一条（不静默跳过，否则用户只看到"无数据"）。
-            items.push({ name: `${account.nickname}：${result.error ?? '查不到额度'}`, remain: 0, note: true })
+            const needsValidation = result.validationUrl !== undefined
+            items.push({
+              name: `${account.nickname}：${result.error ?? '查不到额度'}`
+                + (needsValidation ? '（请点击「前往验证账号」在浏览器完成 Google 验证；「续期」仅刷新 OAuth 令牌，无法跳过该验证）' : ''),
+              remain: 0,
+              note: true,
+              ...(needsValidation
+                ? { actionUrl: result.validationUrl, actionLabel: '前往验证账号' }
+                : {}),
+            })
             continue
           }
           for (const pkg of result.balance.packages ?? []) {

@@ -410,6 +410,10 @@ export type GeminiTier = 'low' | 'medium' | 'high' | 'tiered'
 
 /** 主模型上游名（**不带**档位后缀，后缀由 {@link geminiModelSpec} 拼）。 */
 export const GEMINI_UPSTREAM_FLASH = 'gemini-3.8-flash'
+/** Gemini 3 Flash 上游名（实测仅认裸名，带档位后缀会 404）。 */
+export const GEMINI_UPSTREAM_3_FLASH = 'gemini-3-flash'
+/** Gemini 2.5 Pro 上游名（实测仅认裸名，带档位后缀会 404）。 */
+export const GEMINI_UPSTREAM_2_5_PRO = 'gemini-2.5-pro'
 
 export const GEMINI_BUDGET_LOW = 1_000
 export const GEMINI_BUDGET_MEDIUM = 4_000
@@ -448,13 +452,21 @@ export interface GeminiModelEntry {
   readonly supportsImage: boolean
   readonly effortOptions?: readonly string[]
   readonly defaultEffort?: string
+  /**
+   * 发往上游时是否在 `id` 后拼 `-<tier>` 档位后缀。
+   * 实测只有 `gemini-3.8-flash` 需要后缀（裸名 404）；`gemini-3-flash` 与
+   * `gemini-2.5-pro` 必须发裸名（加 `-medium/-high` 后缀会 404）。
+   */
+  readonly needsEffortSuffix?: boolean
 }
 
 /**
- * 静态模型表（用户拍板：**静态表**，不拉远端目录）。
+ * 静态模型表（不主动周期性探测，避免烧配额打进 429）。
  *
- * 暴露 1 条：主模型带 4 档 efforts。
- * ⚠️ **不暴露 4 个带后缀的模型名** —— 档位走 efforts 下拉框。
+ * 暴露 3 条实测被 Cloud Code Assist 识别且支持 4 档 thinkingBudget 的模型：
+ * - `gemini-3.8-flash`（上游需拼 `-<tier>` 后缀）
+ * - `gemini-3-flash`（上游裸名直发）
+ * - `gemini-2.5-pro`（上游裸名直发）
  * ⚠️ **不暴露 lite**（用户 2026-10-03 拍板）：上游恒 404，暴露即坑。
  */
 export const GEMINI_FALLBACK_MODELS: readonly GeminiModelEntry[] = [
@@ -466,6 +478,27 @@ export const GEMINI_FALLBACK_MODELS: readonly GeminiModelEntry[] = [
     supportsImage: true,
     effortOptions: GEMINI_EFFORT_IDS,
     defaultEffort: GEMINI_DEFAULT_EFFORT,
+    needsEffortSuffix: true,
+  },
+  {
+    id: GEMINI_UPSTREAM_3_FLASH,
+    name: 'Gemini 3 Flash',
+    contextWindow: GEMINI_CONTEXT_WINDOW,
+    maxTokens: GEMINI.maxOutputTokens,
+    supportsImage: true,
+    effortOptions: GEMINI_EFFORT_IDS,
+    defaultEffort: GEMINI_DEFAULT_EFFORT,
+    needsEffortSuffix: false,
+  },
+  {
+    id: GEMINI_UPSTREAM_2_5_PRO,
+    name: 'Gemini 2.5 Pro',
+    contextWindow: GEMINI_CONTEXT_WINDOW,
+    maxTokens: GEMINI.maxOutputTokens,
+    supportsImage: true,
+    effortOptions: GEMINI_EFFORT_IDS,
+    defaultEffort: GEMINI_DEFAULT_EFFORT,
+    needsEffortSuffix: false,
   },
 ]
 
@@ -535,9 +568,12 @@ export function geminiCanonicalModelId(modelId: string): string {
  * （用户选 A、实际跑 B），症状与上述宽容完全相同。
  */
 export function geminiModelSpec(modelId: string, effort?: string): GeminiModelSpec {
-  if (geminiCanonicalModelId(modelId) !== GEMINI_UPSTREAM_FLASH) {
+  const canonical = geminiCanonicalModelId(modelId)
+  const entry = GEMINI_FALLBACK_MODELS.find((item) => item.id === canonical)
+  if (entry === undefined) {
+    const supported = GEMINI_FALLBACK_MODELS.map((item) => item.id).join(', ')
     throw new LlmError(
-      `gemini: 模型 "${modelId}" 不在本 provider 目录中（仅支持 ${GEMINI_UPSTREAM_FLASH}）`,
+      `gemini: 模型 "${modelId}" 不在本 provider 目录中（仅支持 ${supported}）`,
       'INVALID_REQUEST',
       // ⚠️ `status` 只落在 `LlmError.failure`（不是顶层属性），且网关的
       // `failureToOpenAiError` 两处都要读 —— 见 `openai-gateway/stream.ts`。
@@ -546,7 +582,7 @@ export function geminiModelSpec(modelId: string, effort?: string): GeminiModelSp
   }
   const tier = geminiEffortToTier(effort)
   return {
-    upstream: `${GEMINI_UPSTREAM_FLASH}-${tier}`,
+    upstream: entry.needsEffortSuffix === true ? `${entry.id}-${tier}` : entry.id,
     tier,
     thinkingBudget: geminiThinkingBudget(tier),
     includeThoughts: true,

@@ -92,7 +92,16 @@ export interface BalanceView {
    * ⚠️ `note: true` 表示这是**纯说明行**（如"账号规格 Free"、"尚未授权"），
    * `remain` 无意义 —— 前端**不应**把它渲染成数量（否则显示「0 %」误导）。
    */
-  items?: { name: string; remain: number; expireAt?: number; note?: boolean }[]
+  items?: {
+    name: string
+    remain: number
+    expireAt?: number
+    note?: boolean
+    /** 需用户手工完成操作（如 Google `VALIDATION_REQUIRED` 验证）时展示的跳转链接。 */
+    actionUrl?: string
+    /** 跳转按钮文案（缺省「前往验证」）。 */
+    actionLabel?: string
+  }[]
   /** 取得该读数的时间。 */
   at: number
 }

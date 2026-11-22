@@ -60,6 +60,8 @@ export interface OpenAiChatRequest {
   tools?: OpenAiTool[]
   tool_choice?: unknown
   reasoning_effort?: string
+  response_format?: unknown
+  seed?: number
   /** 部分客户端会带；忽略即可。 */
   [key: string]: unknown
 }
@@ -110,7 +112,10 @@ function splitContent(content: OpenAiMessage['content']): {
 }
 
 /** 把 OpenAI 的消息数组转成 DSH 的 RequestMessage[]。 */
-export function toDshMessages(messages: OpenAiMessage[]): {
+export function toDshMessages(
+  messages: OpenAiMessage[],
+  options?: { preserveImageUrls?: boolean; preserveSystemMessages?: boolean },
+): {
   messages: RequestMessage[]
   system: string | undefined
 } {
@@ -121,19 +126,33 @@ export function toDshMessages(messages: OpenAiMessage[]): {
     const { text, images } = splitContent(message.content)
 
     if (message.role === 'system' || message.role === 'developer') {
-      if (text.length > 0) systemParts.push(text)
+      if (text.length > 0) {
+        systemParts.push(text)
+        if (options?.preserveSystemMessages === true) {
+          out.push({
+            role: 'system',
+            content: [{ type: 'text', text }],
+          } as unknown as RequestMessage)
+        }
+      }
       continue
     }
 
     if (message.role === 'user') {
-      // ⚠️ DSH 的 user 消息 content 是块数组；图片块需要 attachment 引用
-      // （由附件服务提供），网关没有附件服务，故这里把图片降级为文本说明，
-      // 避免静默丢图导致模型看到空内容。
+      // ⚠️ DSH 的 user 消息 content 是块数组；多数适配器只认 attachment 引用，
+      // 网关没有附件服务，默认把图片降级为文本占位符；但原生支持 `image_url` 透传的
+      // 适配器（如 vertex，其 `serializeMessages` 直接认 `type: 'image_url'` 块）可保留原图。
       const blocks: Record<string, unknown>[] = []
       for (const image of images) {
-        blocks.push({ type: 'text', text: `[image omitted: ${image.url.slice(0, 64)}]` })
+        if (options?.preserveImageUrls === true) {
+          blocks.push({ type: 'image_url', image_url: { url: image.url } })
+        } else {
+          blocks.push({ type: 'text', text: `[image omitted: ${image.url.slice(0, 64)}]` })
+        }
       }
-      blocks.push({ type: 'text', text })
+      if (text.length > 0 || blocks.length === 0) {
+        blocks.push({ type: 'text', text })
+      }
       // ⚠️⚠️ **必须始终是块数组**，不能退化成裸字符串（真实缺陷，2026-10-14）。
       //
       // DSH 的 `RequestMessage.content` 契约是**块数组**（`ContentBlock[]`）。
@@ -231,7 +250,11 @@ export function toGenerateOptions(
   request: OpenAiChatRequest,
   context: ToGenerateOptionsContext,
 ): GenerateOptions {
-  const { messages, system } = toDshMessages(request.messages ?? [])
+  const isVertex = context.provider === 'vertex'
+  const { messages, system } = toDshMessages(request.messages ?? [], {
+    preserveImageUrls: isVertex,
+    preserveSystemMessages: isVertex,
+  })
   const tools = toDshTools(request.tools)
   const stop = typeof request.stop === 'string' ? [request.stop] : request.stop
   const maxTokens = request.max_tokens ?? request.max_completion_tokens
@@ -280,10 +303,30 @@ export function toGenerateOptions(
   if (typeof request.reasoning_effort === 'string' && request.reasoning_effort.length > 0) {
     options.reasoningEffort = request.reasoning_effort as GenerateOptions['reasoningEffort']
   }
+  // OpenAI 原样透传扩展参数（供 vertex 这类 OpenAI 透传适配器读取，其它适配器忽略）。
+  const passthrough = options as GenerateOptions & {
+    useNonStream?: boolean
+    top_p?: number
+    tool_choice?: unknown
+    response_format?: unknown
+    seed?: number
+  }
+  if (typeof request.top_p === 'number' && Number.isFinite(request.top_p)) {
+    passthrough.top_p = request.top_p
+  }
+  if (request.tool_choice !== undefined) {
+    passthrough.tool_choice = request.tool_choice
+  }
+  if (request.response_format !== undefined) {
+    passthrough.response_format = request.response_format
+  }
+  if (typeof request.seed === 'number' && Number.isFinite(request.seed)) {
+    passthrough.seed = request.seed
+  }
   // ⚠️ 这个字段**不属于** DSH 的 `GenerateOptions`（是本网关给 Build 渠道的扩展），
   //    故用断言挂上去；其它适配器忽略它即可。
   if (context.useNonStream !== undefined) {
-    (options as GenerateOptions & { useNonStream?: boolean }).useNonStream = context.useNonStream
+    passthrough.useNonStream = context.useNonStream
   }
   return options
 }

@@ -565,6 +565,7 @@ function renderProvider(provider) {
         case 'refresh':
           await api(`/api/p/${provider.id}/refresh`, { method: 'POST', body: '{}' })
           toast('已触发续期', 'ok')
+          await load()
           break
         case 'more':
           moreBox.hidden = !moreBox.hidden
@@ -904,10 +905,20 @@ function renderBalance(balance) {
       : ''
     // `note: true` = 纯说明行（账号规格 / 未授权），不显示数量。
     const amount = item.note === true ? '' : `<code>${item.remain} ${unit}</code>`
+    const safeUrl = typeof item.actionUrl === 'string' && /^https?:\/\//i.test(item.actionUrl)
+      ? item.actionUrl
+      : ''
+    const actions = safeUrl
+      ? `<span class="endpoint-actions">
+           <a class="btn btn-sm btn-primary" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.actionLabel || '前往验证')}</a>
+           <button type="button" class="btn btn-sm copyable" data-copy="${escapeHtml(safeUrl)}" title="复制验证链接到剪贴板">复制链接</button>
+         </span>`
+      : ''
     return `
     <div class="endpoint">
-      <span class="endpoint-label">${escapeHtml(item.name)}${exp}</span>
+      <div class="endpoint-label">${escapeHtml(item.name)}${exp}</div>
       ${amount}
+      ${actions}
     </div>`
   }).join('')
   const header = balance.unit === 'percent'

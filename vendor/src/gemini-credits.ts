@@ -164,6 +164,12 @@ export interface GeminiQuotaWindow {
   readonly remainingFraction: number
 }
 
+/** Google 账号身份/安全验证（`VALIDATION_REQUIRED`）链接信息。 */
+export interface GeminiValidationInfo {
+  readonly url: string
+  readonly linkText?: string
+}
+
 /** 一次配额查询的结果（**不抛错**，失败用 `error` 表达）。 */
 export interface GeminiBalanceResult {
   balance: CreditBalance | null
@@ -175,6 +181,10 @@ export interface GeminiBalanceResult {
    * 配额行跟着报错 —— 它只是一栏附注信息。拿不到就不渲染那一行。
    */
   tier?: GeminiAccountTier
+  /** 上游返回 `VALIDATION_REQUIRED` 时的账号验证跳转链接。 */
+  validationUrl?: string
+  /** 验证链接按钮建议文案（来自上游 `validation_url_link_text` / `validationUrlLinkText`）。 */
+  validationUrlText?: string
 }
 
 /** {@link fetchGeminiCreditBalance} 的可选参数。 */
@@ -331,7 +341,11 @@ export async function fetchGeminiCreditBalance(
   }
 
   const result = await requestQuota(credential, options.fetcher ?? fetch)
-  cache.set(token, { at: now, result })
+  // ⚠️ `VALIDATION_REQUIRED` 不写入 60 秒缓存：用户在浏览器完成验证后应能立即刷新出配额，
+  //    而不是被旧的 403 缓存卡住一分钟。
+  if (result.validationUrl === undefined) {
+    cache.set(token, { at: now, result })
+  }
   return result
 }
 
@@ -344,11 +358,24 @@ async function requestQuota(
   // ⚠️ 档位与配额**并行**发，且档位失败绝不污染配额结果（`catch` 吞成
   // `undefined`）：面板的「账号规格」是一栏附注，不能因为它挂了就把整行
   // 变成错误 —— 那正是「测试能发请求、配额却报错」那类误报的翻版。
-  const [quota, tier] = await Promise.all([
+  const [quota, assist] = await Promise.all([
     requestQuotaSummary(credential, fetcher, project),
-    requestAccountTier(credential, fetcher).catch(() => undefined),
+    requestAccountAssist(credential, fetcher).catch(() => undefined),
   ])
-  return tier === undefined ? quota : { ...quota, tier }
+  const tier = assist?.tier
+  const fallbackValidation = quota.validationUrl === undefined ? assist?.validation : undefined
+  return {
+    ...quota,
+    ...(tier === undefined ? {} : { tier }),
+    ...(fallbackValidation === undefined
+      ? {}
+      : {
+          validationUrl: fallbackValidation.url,
+          ...(fallbackValidation.linkText === undefined
+            ? {}
+            : { validationUrlText: fallbackValidation.linkText }),
+        }),
+  }
 }
 
 /** 配额本体（`retrieveUserQuotaSummary`）。 */
@@ -374,14 +401,26 @@ async function requestQuotaSummary(
 
   const text = await response.text().catch(() => '')
   if (!response.ok) {
+    const parsed = response.status === 401 || response.status === 403
+      ? parseQuotaRejection(text)
+      : undefined
     return {
       balance: null,
       // ⚠️ 403 有两种成因，文案不能一概说"凭据已失效"：本账号缺 5 小时窗口时
       // 上游对 `{}` 回 `SUBSCRIPTION_REQUIRED`，凭据其实是好的（用户报障形态）。
-      // 这里把上游的 `reason` 透出来，否则面板只会误导人去重新登录。
-      error: response.status === 401 || response.status === 403
-        ? `配额查询被拒（HTTP ${response.status}）${quotaRejectionHint(text)}`
+      // 这里把上游的 `reason`（及 `VALIDATION_REQUIRED` 验证链接）透出来，
+      // 否则面板只会让人盲目「续期」或重新登录。
+      error: parsed !== undefined
+        ? `配额查询被拒（HTTP ${response.status}）${parsed.hint}`
         : `配额查询失败（HTTP ${response.status}）：${text.slice(0, 200)}`,
+      ...(parsed?.validation === undefined
+        ? {}
+        : {
+            validationUrl: parsed.validation.url,
+            ...(parsed.validation.linkText === undefined
+              ? {}
+              : { validationUrlText: parsed.validation.linkText }),
+          }),
     }
   }
 
@@ -411,10 +450,10 @@ async function requestQuotaSummary(
  *
  * 解不出档位就返回 `undefined`（面板不渲染那一行），**不编造**。
  */
-async function requestAccountTier(
+async function requestAccountAssist(
   credential: GeminiCredential,
   fetcher: typeof fetch,
-): Promise<GeminiAccountTier | undefined> {
+): Promise<{ tier?: GeminiAccountTier; validation?: GeminiValidationInfo } | undefined> {
   const response = await fetcher(`${GEMINI_ENDPOINT_SANDBOX}${GEMINI_LOAD_CODE_ASSIST_PATH}`, {
     method: 'POST',
     headers: geminiHeaders(credential),
@@ -425,7 +464,13 @@ async function requestAccountTier(
   const text = await response.text().catch(() => '')
   if (text === '') return undefined
   try {
-    return parseGeminiAccountTier(JSON.parse(text))
+    const payload: unknown = JSON.parse(text)
+    const tier = parseGeminiAccountTier(payload)
+    const validation = extractValidationFromPayload(payload)
+    return {
+      ...(tier === undefined ? {} : { tier }),
+      ...(validation === undefined ? {} : { validation }),
+    }
   } catch {
     return undefined
   }
@@ -436,18 +481,102 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** 校验并规范化外部跳转 URL（只允许 http/https，防 javascript: 等伪协议注入）。 */
+function asHttpUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (trimmed === '') return undefined
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? trimmed : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function makeValidationInfo(url: string, rawText: unknown): GeminiValidationInfo {
+  const linkText = typeof rawText === 'string' && rawText.trim() !== '' ? rawText.trim() : undefined
+  return linkText === undefined ? { url } : { url, linkText }
+}
+
+/** 从已解析的 Google API 响应对象（403 error.details 或 loadCodeAssist.ineligibleTiers）提取验证链接。 */
+function extractValidationFromPayload(payload: unknown): GeminiValidationInfo | undefined {
+  if (typeof payload !== 'object' || payload === null) return undefined
+  const root = payload as Record<string, unknown>
+
+  const error = root.error
+  if (typeof error === 'object' && error !== null) {
+    const details = Array.isArray((error as Record<string, unknown>).details)
+      ? (error as Record<string, unknown>).details as unknown[]
+      : []
+    // ① 优先读取 ErrorInfo.metadata.validation_url（最准确，与 learn_more 区分开）
+    for (const item of details) {
+      if (typeof item !== 'object' || item === null) continue
+      const rec = item as Record<string, unknown>
+      const meta = rec.metadata
+      if (typeof meta !== 'object' || meta === null) continue
+      const metaRec = meta as Record<string, unknown>
+      const url = asHttpUrl(metaRec.validation_url ?? metaRec.validationUrl)
+      if (url !== undefined) {
+        return makeValidationInfo(url, metaRec.validation_url_link_text ?? metaRec.validationUrlLinkText)
+      }
+    }
+    // ② 兜底读取 google.rpc.Help.links[]（跳过 support.google.com 帮助文档链接）
+    for (const item of details) {
+      if (typeof item !== 'object' || item === null) continue
+      const links = (item as Record<string, unknown>).links
+      if (!Array.isArray(links)) continue
+      for (const link of links) {
+        if (typeof link !== 'object' || link === null) continue
+        const url = asHttpUrl((link as Record<string, unknown>).url)
+        if (url === undefined) continue
+        if (url.includes('support.google.com/')) continue
+        return makeValidationInfo(url, (link as Record<string, unknown>).description)
+      }
+    }
+  }
+
+  // ③ loadCodeAssist 200 响应里的 ineligibleTiers[].validationUrl
+  const ineligible = root.ineligibleTiers
+  if (Array.isArray(ineligible)) {
+    for (const entry of ineligible) {
+      if (typeof entry !== 'object' || entry === null) continue
+      const rec = entry as Record<string, unknown>
+      const url = asHttpUrl(rec.validationUrl ?? rec.validation_url)
+      if (url !== undefined) {
+        return makeValidationInfo(url, rec.validationUrlLinkText ?? rec.validation_url_link_text)
+      }
+    }
+  }
+  return undefined
+}
+
 /**
- * 从 403/401 的响应体里挖出一句能指向真因的话。
+ * 从 Cloud Code Assist 响应原文中提取 `VALIDATION_REQUIRED` 验证链接。
+ * 供配额查询面板与推理适配器共用，避免两处重复解析上游报错 JSON。
+ */
+export function extractGeminiValidationUrl(text: string): GeminiValidationInfo | undefined {
+  if (text.trim() === '') return undefined
+  try {
+    return extractValidationFromPayload(JSON.parse(text))
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 从 403/401 的响应体里挖出一句能指向真因的话（并附带可选验证链接）。
  *
  * 上游的错误体是 `{"error":{"status":"PERMISSION_DENIED","details":[{"reason":
- * "SUBSCRIPTION_REQUIRED",…}]}}`。凭据真失效时通常是 `UNAUTHENTICATED` /
- * `invalid_grant`；`SUBSCRIPTION_REQUIRED` 则完全是另一回事（账号形态差异，
- * 不是凭据问题）。挖不出就把正文前 160 字附上，别吞掉现场。
+ * "SUBSCRIPTION_REQUIRED",…}]}}` 或 `VALIDATION_REQUIRED`。凭据真失效时通常是
+ * `UNAUTHENTICATED` / `invalid_grant`；`VALIDATION_REQUIRED` 需要用户打开
+ * `validation_url` 完成账号验证，挖不出链接就把正文前 160 字附上，别吞掉现场。
  */
-function quotaRejectionHint(text: string): string {
+function parseQuotaRejection(text: string): { hint: string; validation?: GeminiValidationInfo } {
   try {
     const payload: unknown = JSON.parse(text)
     if (typeof payload === 'object' && payload !== null) {
+      const validation = extractValidationFromPayload(payload)
       const error = (payload as Record<string, unknown>).error
       if (typeof error === 'object' && error !== null) {
         const record = error as Record<string, unknown>
@@ -458,12 +587,14 @@ function quotaRejectionHint(text: string): string {
             : undefined))
           .find((value): value is string => typeof value === 'string' && value !== '')
         const message = typeof record.message === 'string' ? record.message : ''
-        if (reason !== undefined) return `（${reason}）：${message.slice(0, 160)}`
-        if (message !== '') return `：${message.slice(0, 160)}`
+        const hint = reason !== undefined
+          ? `（${reason}）：${message.slice(0, 160)}`
+          : (message !== '' ? `：${message.slice(0, 160)}` : (text === '' ? '' : `：${text.slice(0, 160)}`))
+        return validation === undefined ? { hint } : { hint, validation }
       }
     }
   } catch {
     // 非 JSON 就走下面的兜底。
   }
-  return text === '' ? '' : `：${text.slice(0, 160)}`
+  return { hint: text === '' ? '' : `：${text.slice(0, 160)}` }
 }

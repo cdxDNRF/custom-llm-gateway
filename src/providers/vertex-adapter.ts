@@ -103,6 +103,11 @@ export const VERTEX_MODELS: readonly VertexModelEntry[] = [
     contextWindow: 1_048_576, maxTokens: 65_536,
     effortOptions: ['low', 'medium', 'high', 'max'],
   },
+  {
+    id: 'gemini-4-neon', name: 'Gemini 4 Neon',
+    contextWindow: 1_048_576, maxTokens: 65_536,
+    effortOptions: ['low', 'medium', 'high', 'max'],
+  },
   { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', contextWindow: 1_048_576, maxTokens: 65_536 },
   { id: 'gemini-3.7-flash', name: 'Gemini 3.7 Flash', contextWindow: 1_048_576, maxTokens: 65_536 },
   { id: 'gemini-3.6-flash', name: 'Gemini 3.6 Flash', contextWindow: 1_048_576, maxTokens: 65_536 },
@@ -419,19 +424,29 @@ export class VertexAdapter extends LlmAdapter {
   }
 
   async listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
-    return this.models.map((m) => ({
+    return this.models.map((m): LlmModelInfo => ({
       provider: 'vertex',
       id: m.id,
       name: m.name,
+      inputModalities: ['text', 'image'],
+      ...(m.contextWindow > 0 ? { contextWindow: m.contextWindow, maxTokens: m.maxTokens } : {}),
       ...(m.effortOptions === undefined ? {} : { effortOptions: m.effortOptions }),
     }))
   }
 
   /** 完整目录（不套黑名单），供 Web UI「模型管理」用；**必须同步**。 */
-  listAllModels(): readonly { id: string; name: string; effortOptions?: readonly string[] }[] {
+  listAllModels(): readonly {
+    id: string
+    name: string
+    contextWindow: number
+    maxTokens: number
+    effortOptions?: readonly string[]
+  }[] {
     return this.models.map((m) => ({
       id: m.id,
       name: m.name,
+      contextWindow: m.contextWindow,
+      maxTokens: m.maxTokens,
       // 档位下拉的数据源（见 provider-common.ts 的透传注释）
       ...(m.effortOptions === undefined ? {} : { effortOptions: m.effortOptions }),
     }))
@@ -486,7 +501,7 @@ export class VertexAdapter extends LlmAdapter {
 
     // 请求体：把前端给的 OpenAI 请求体原样送上去，只改 model 与回传签名。
     const payload = {
-      ...toOpenAiBody(options),
+      ...toOpenAiBody(options, entry.maxTokens),
       model: normalizeVertexModel(model),
       stream: true,
     }
@@ -505,12 +520,50 @@ export class VertexAdapter extends LlmAdapter {
       )
     }
     const finalPayload = withSignatures
+    const attemptParams = {
+      url,
+      credential: account.credential,
+      signal: options.signal,
+      maxTokens: options.maxTokens,
+    }
+    let producedContent = yield* this.streamSingleAttempt({
+      ...attemptParams,
+      payload: finalPayload,
+    })
+    if (!producedContent && hasSystemMessage(finalPayload)) {
+      this.options.warn?.(
+        '[vertex] 上游返回 200 空响应（可能触发 systemInstruction 审核），'
+        + '自动将 system 消息降级为 user 消息重试一次',
+      )
+      producedContent = yield* this.streamSingleAttempt({
+        ...attemptParams,
+        payload: downgradeSystemMessagesToUser(finalPayload),
+      })
+    }
+    if (!producedContent) {
+      throw new LlmError(
+        'vertex: 上游返回空响应（未产出任何内容，可能触发了安全过滤）',
+        'EMPTY_RESPONSE',
+      )
+    }
+  }
 
-    let response = await this.postWithRetry(url, account.credential, finalPayload, options.signal)
+  /**
+   * 执行单次上游流式请求：在首个实际内容块到达前暂存预前块（如 `usage`），
+   * 返回本次流是否产出过正文/思考/工具调用，便于上层决定是否降级重试。
+   */
+  private async *streamSingleAttempt(input: {
+    url: string
+    credential: VertexServiceAccount
+    payload: Record<string, unknown>
+    signal: AbortSignal | undefined
+    maxTokens: number | undefined
+  }): AsyncGenerator<StreamChunk, boolean, undefined> {
+    let response = await this.postWithRetry(input.url, input.credential, input.payload, input.signal)
     // 401：token 可能被提前吊销 ⇒ 强制刷新后重试一次（**只重试一次**）。
     if (response.status === 401) {
       this.tokens.invalidate()
-      response = await this.postWithRetry(url, account.credential, finalPayload, options.signal)
+      response = await this.postWithRetry(input.url, input.credential, input.payload, input.signal)
     }
 
     if (response.status !== 200) {
@@ -545,9 +598,11 @@ export class VertexAdapter extends LlmAdapter {
       headers: response.headers,
     })
 
-    yield* consumeOpenAiSse(
+    let sawContent = false
+    const pendingUsages: StreamChunk[] = []
+    const sseStream = consumeOpenAiSse(
       tappedResponse,
-      { ...(options.signal === undefined ? {} : { signal: options.signal }) },
+      { ...(input.signal === undefined ? {} : { signal: input.signal }) },
       {
         label: 'vertex',
         /*
@@ -595,9 +650,28 @@ export class VertexAdapter extends LlmAdapter {
          */
         firstTokenTimeoutMs: 300_000,
         chunkTimeoutMs: 300_000,
-        ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+        ...(input.maxTokens === undefined ? {} : { maxTokens: input.maxTokens }),
       },
     )
+    for await (const chunk of sseStream) {
+      if (!sawContent) {
+        if (
+          chunk.type === 'text-delta'
+          || chunk.type === 'reasoning-delta'
+          || chunk.type === 'tool-call-delta'
+        ) {
+          sawContent = true
+          for (const buffered of pendingUsages) yield buffered
+          pendingUsages.length = 0
+          yield chunk
+        } else if (chunk.type !== 'finish') {
+          pendingUsages.push(chunk)
+        }
+        continue
+      }
+      yield chunk
+    }
+    return sawContent
   }
 
   /**
@@ -685,6 +759,63 @@ export class VertexAdapter extends LlmAdapter {
   }
 }
 
+const VERTEX_VALID_EFFORTS: ReadonlySet<string> = new Set([
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'max',
+])
+
+/** 归一化 reasoning_effort：只透传上游实测枚举，xhigh/extra 映射到 max，不支持值剥离以免 400。 */
+function normalizeVertexReasoningEffort(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const value = raw.trim().toLowerCase()
+  if (value === '') return undefined
+  if (VERTEX_VALID_EFFORTS.has(value)) return value
+  if (value === 'xhigh' || value === 'extra' || value === 'extra_high' || value === 'extra-high') {
+    return 'max'
+  }
+  return undefined
+}
+
+/** 兼容 Anthropic `/v1/messages` 传入的 `tool_choice` 对象形态。 */
+function normalizeVertexToolChoice(raw: unknown): unknown {
+  if (typeof raw !== 'object' || raw === null) return raw
+  const record = raw as { type?: unknown; name?: unknown }
+  if (record.type === 'auto') return 'auto'
+  if (record.type === 'none') return 'none'
+  if (record.type === 'any') return 'required'
+  if (record.type === 'tool' && typeof record.name === 'string' && record.name.length > 0) {
+    return { type: 'function', function: { name: record.name } }
+  }
+  return raw
+}
+
+/** 判断请求体中是否包含 `role: 'system'` 消息。 */
+function hasSystemMessage(payload: Record<string, unknown>): boolean {
+  const messages = payload.messages
+  return Array.isArray(messages) && messages.some(
+    (m) => typeof m === 'object' && m !== null && (m as { role?: unknown }).role === 'system',
+  )
+}
+
+/**
+ * 将请求体中的 `role: 'system'` 原位降级为 `role: 'user'`。
+ * 用于在触发 `systemInstruction` 严格预审（200 空流）时保留原始位置与指令上下文重试。
+ */
+function downgradeSystemMessagesToUser(payload: Record<string, unknown>): Record<string, unknown> {
+  const messages = Array.isArray(payload.messages) ? payload.messages : []
+  return {
+    ...payload,
+    messages: messages.map((m) => (
+      typeof m === 'object' && m !== null && (m as { role?: unknown }).role === 'system'
+        ? { ...(m as Record<string, unknown>), role: 'user' }
+        : m
+    )),
+  }
+}
+
 /**
  * 把 `GenerateOptions` 摊成 OpenAI 请求体。
  *
@@ -692,7 +823,7 @@ export class VertexAdapter extends LlmAdapter {
  * `temperature` …），只把已知需要改名的换掉。抄一份字段映射表，
  * 上游加字段时必然漂移 —— 这是本仓库反复踩过的缺陷类型。
  */
-function toOpenAiBody(options: GenerateOptions): Record<string, unknown> {
+function toOpenAiBody(options: GenerateOptions, maxAllowedTokens = 65_536): Record<string, unknown> {
   const source = options as unknown as Record<string, unknown>
   /**
    * ⚠️⚠️ **必须用 `serializeMessages` 转换，不能直接传 `options.messages`**
@@ -708,10 +839,21 @@ function toOpenAiBody(options: GenerateOptions): Record<string, unknown> {
    *
    * 其它所有 OpenAI 兼容渠道（buddy/qoder/autoclaw…）都走这个函数，
    * 它还顺带处理了：工具结果配对、图片内联、预填充剥离。
+   *
+   * ⚠️ **若 `options.messages` 中无原位 `system`，需回填 `options.system`**：
+   *    通过网关 `/v1/chat/completions` 进来的 `vertex` 请求会在 `toDshMessages`
+   *    中原位保留 `role: 'system'`（不破坏酒馆等客户端的 Depth-0 / 中间穿插语义）；
+   *    若调用方直接传入 `{ system, messages }`（无原位 `system`），则兜底插到首部。
    */
-  const body: Record<string, unknown> = {
-    messages: serializeMessages(options.messages as never),
+  const messages = serializeMessages(options.messages as never)
+  if (
+    typeof options.system === 'string'
+    && options.system.length > 0
+    && !messages.some((m) => m.role === 'system')
+  ) {
+    messages.unshift({ role: 'system', content: options.system })
   }
+  const body: Record<string, unknown> = { messages }
   /**
    * ⚠️⚠️ **`tools` 必须转换，不能直接透传**（真实缺陷，2026-11-12 实测）。
    *
@@ -749,11 +891,17 @@ function toOpenAiBody(options: GenerateOptions): Record<string, unknown> {
 
   // 其余标量/数组字段原样带过去（`model` 与 `stream` 由调用方覆盖）。
   for (const key of [
-    'tool_choice', 'temperature', 'top_p', 'max_tokens', 'stop',
-    'reasoning_effort', 'response_format', 'seed',
+    'temperature', 'top_p', 'max_tokens', 'stop', 'response_format', 'seed',
   ]) {
     const value = source[key]
     if (value !== undefined) body[key] = value
+  }
+  if (source['tool_choice'] !== undefined) {
+    body.tool_choice = normalizeVertexToolChoice(source['tool_choice'])
+  }
+  const effort = normalizeVertexReasoningEffort(options.reasoningEffort ?? source['reasoning_effort'])
+  if (effort !== undefined) {
+    body.reasoning_effort = effort
   }
   if (options.maxTokens !== undefined && body.max_tokens === undefined) {
     body.max_tokens = options.maxTokens
@@ -774,8 +922,9 @@ function toOpenAiBody(options: GenerateOptions): Record<string, unknown> {
    */
   const MIN_THINKING_TOKENS = 1024
   const current = typeof body.max_tokens === 'number' ? body.max_tokens : undefined
-  if (current !== undefined && current < MIN_THINKING_TOKENS) {
-    body.max_tokens = MIN_THINKING_TOKENS
+  if (current !== undefined) {
+    if (current < MIN_THINKING_TOKENS) body.max_tokens = MIN_THINKING_TOKENS
+    else if (maxAllowedTokens > 0 && current > maxAllowedTokens) body.max_tokens = maxAllowedTokens
   }
   return body
 }

@@ -49,7 +49,6 @@ import {
   GEMINI_MAX_REQUEST_BODY_BYTES,
   GEMINI_SESSION_LANE_INFER,
   GEMINI_STREAM_PATH,
-  GEMINI_UPSTREAM_FLASH,
   geminiCanonicalModelId,
   geminiFallbackEntries,
   geminiHeaders,
@@ -64,6 +63,7 @@ import {
   type GeminiProduct,
 } from './gemini.js'
 import { consumeGeminiSse, translateGeminiRequest } from './gemini-messages.js'
+import { extractGeminiValidationUrl } from './gemini-credits.js'
 import { planSessionTitleThinking } from './session-title.js'
 import { persistGeminiProject, resolveGeminiProject } from './gemini-project.js'
 import { geminiNetworkHint } from './gemini-proxy.js'
@@ -516,10 +516,12 @@ export class GeminiAdapter extends LlmAdapter {
     // ⚠️ 限流标记 / `account.test` 探测链路传来的是**带档位的名字**
     // （写标记用请求原始 id），先归一化再查表 —— 否则「测一下被限流的
     // 档位」会被误拒（探测功能回归）。
-    const entry = this.loadModels().find((item) => item.id === geminiCanonicalModelId(options.model))
+    const models = this.loadModels()
+    const entry = models.find((item) => item.id === geminiCanonicalModelId(options.model))
     if (entry === undefined) {
+      const supported = models.map((item) => item.id).join(', ')
       throw new LlmError(
-        `gemini: 模型 "${options.model}" 不在本 provider 目录中（仅支持 ${GEMINI_UPSTREAM_FLASH}）`,
+        `gemini: 模型 "${options.model}" 不在本 provider 目录中（仅支持 ${supported}）`,
         'INVALID_REQUEST',
         // 模型名写错是确定性失败：带上 404，网关才不会把它当 502 让客户端白重试。
         { status: 404 },
@@ -793,6 +795,33 @@ export class GeminiAdapter extends LlmAdapter {
           // 升过代仍报同一条：不再兜圈子，如实透传（见 GEMINI_MAX_SESSION_BUMPS）。
         }
 
+        // 2.6 VALIDATION_REQUIRED（403）：账号被 Google 要求身份验证。
+        // 若账号池内还有其它未试过的账号则先切换让正常账号继续服务；
+        // 若没有可切换账号，不再写入限流冷却（避免验证完仍被本地锁 60 秒）并直接抛出含验证链接的 403。
+        const validation = status === 403 ? extractGeminiValidationUrl(text) : undefined
+        if (validation !== undefined) {
+          if (pool !== undefined && rotations < GEMINI_MAX_ROTATE - 1) {
+            const next = await pool.getAvailableAccount<GeminiCredential>(this.product.id, options.model, tried)
+            if (next !== null && next !== undefined && !tried.has(next.entry.id)) {
+              if (currentAccountId !== '') {
+                await pool
+                  .updateModelRateLimit(currentAccountId, options.model, Date.now() + GEMINI_RATE_LIMIT_COOLDOWN_MS)
+                  .catch(() => {})
+              }
+              rotations++
+              tried.add(next.entry.id)
+              currentAccountId = next.entry.id
+              credential = next.credential
+              endpointIdx = 0
+              endpointSwitched = false
+              droppedSignatures = false
+              refreshedOnce = false
+              continue
+            }
+          }
+          throw this.classifyFailure(status, text)
+        }
+
         const endpointFirst = status === 403
           || status === 404
           || (status === 400 && isGeminiSwitchableText(text))
@@ -891,6 +920,16 @@ export class GeminiAdapter extends LlmAdapter {
       return new LlmError(message, 'QUOTA_EXCEEDED', { status })
     }
     if (status === 429) return new LlmError(message, 'RATE_LIMIT', { status })
+    if (status === 403) {
+      const validation = extractGeminiValidationUrl(text)
+      if (validation !== undefined) {
+        return new LlmError(
+          `gemini: 账号需完成 Google 身份验证（VALIDATION_REQUIRED），请在浏览器打开验证链接后重试：${validation.url}`,
+          'FORBIDDEN',
+          { status },
+        )
+      }
+    }
     // ⚠️ 403/404 归 `SERVER`（计划 §3.1 明确），**不**用 `httpErrorCode` 的
     // `AUTH`：这两个码在 Cloud Code 上更多是「入口/模型注册表不认」，
     // 归成 AUTH 会把用户引向「去重新登录」这个无效动作。

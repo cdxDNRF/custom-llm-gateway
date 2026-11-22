@@ -89,6 +89,10 @@ node -e '
     // 校验严格，`{type:'array'}` 不带 `items` 会 400（ZCode/OpenCode 的
     // `constraints` 参数就是这样）。这条是本机必保的修复。
     ["array items 补全",        "vendor/src/gemini.ts",         "out.items ="],
+    ["gemini-3-flash 模型条目", "vendor/src/gemini.ts",         "GEMINI_UPSTREAM_3_FLASH = \x27gemini-3-flash\x27"],
+    ["gemini-2.5-pro 模型条目", "vendor/src/gemini.ts",         "GEMINI_UPSTREAM_2_5_PRO = \x27gemini-2.5-pro\x27"],
+    ["gemini 验证链接提取",     "vendor/src/gemini-credits.ts", "export function extractGeminiValidationUrl"],
+    ["gemini 推理验证透传",     "vendor/src/gemini-adapter.ts", "extractGeminiValidationUrl("],
     // 原生搜索的几处接线（这些在 src/ 里，rsync 不碰 vendor 之外的，但仍登记防手滑）
     ["2287eb7 工具名排除",      "src/core/native-search.ts", "toolsearch"],
     ["6346c26 服务端搜索工具",  "src/core/anthropic.ts",     "web_search"],
@@ -119,6 +123,295 @@ node -e '
   if (missing.length) { console.error("     丢失:"); for (const m of missing) console.error("       - " + m); process.exit(1) }
   console.log(`     ${checks.length} 项全部在位`)
 ' && ok "本机自有修复完整" || bad "有本机修复丢失 —— 跑 scripts/sync-vendor.sh 会重放补丁；插件热修见 .hotfix-backup/README.md"
+
+echo "⑧ Vertex 渠道行为回归（原位 system / 空流降级重试 / 参数与目录元数据）…"
+node --import tsx/esm --input-type=module -e '
+  import assert from "node:assert/strict"
+  import { generateKeyPairSync } from "node:crypto"
+  import { toGenerateOptions } from "./src/core/protocol.ts"
+  import { VertexAdapter } from "./src/providers/vertex-adapter.ts"
+  import { VERTEX_DEFAULT_MODELS } from "./src/providers/vertex-transport.ts"
+
+  const origFetch = globalThis.fetch
+
+  const { privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    publicKeyEncoding: { type: "spki", format: "pem" },
+  })
+  const cred = {
+    project_id: "test-proj",
+    client_email: "svc@test-proj.iam.gserviceaccount.com",
+    private_key: privateKey,
+  }
+  const warns = []
+  const captured = []
+  let chatCalls = 0
+  let scenario = "retry-then-ok"
+
+  const sseResponse = (frames) => new Response(frames.join(""), {
+    status: 200,
+    headers: { "content-type": "text/event-stream" },
+  })
+
+  globalThis.fetch = async (url, init) => {
+    const target = String(url)
+    if (target.includes("oauth2.googleapis.com/token")) {
+      return new Response(JSON.stringify({ access_token: "mock-token", expires_in: 3600 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    }
+    captured.push(JSON.parse(String(init.body)))
+    chatCalls += 1
+    if (scenario === "retry-then-ok" && chatCalls === 1) {
+      return sseResponse([
+        "data: " + JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 12, completion_tokens: 0 } }) + "\n\n",
+        "data: [DONE]\n\n",
+      ])
+    }
+    if (scenario === "always-empty") {
+      return sseResponse([
+        "data: " + JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] }) + "\n\n",
+        "data: [DONE]\n\n",
+      ])
+    }
+    return sseResponse([
+      "data: " + JSON.stringify({ choices: [{ delta: { role: "assistant", content: "Retried OK" } }] }) + "\n\n",
+      "data: " + JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 15, completion_tokens: 2 } }) + "\n\n",
+      "data: [DONE]\n\n",
+    ])
+  }
+
+  const adapter = new VertexAdapter({
+    resolveAccount: async () => ({ accountId: "acct-1", credential: cred }),
+    warn: (m) => warns.push(m),
+  })
+
+  const runStream = async (opts) => {
+    let text = ""
+    for await (const chunk of adapter.stream(opts)) {
+      if (chunk.type === "text-delta") text += chunk.text
+    }
+    return text
+  }
+
+  // Case 1: SillyTavern 原位 system + image_url + xhigh/top_p/tool_choice/response_format/seed + 200 空流降级重试
+  const stOpts = toGenerateOptions({
+    model: "gemini-4-hydrogen",
+    stream: true,
+    top_p: 0.98,
+    max_completion_tokens: 128000,
+    tool_choice: { type: "any" },
+    response_format: { type: "json_object" },
+    seed: 42,
+    reasoning_effort: "xhigh",
+    messages: [
+      { role: "system", content: "Main" },
+      { role: "user", content: [{ type: "image_url", image_url: { url: "https://example.com/a.png" } }, { type: "text", text: "Look" }] },
+      { role: "system", content: "Mid" },
+      { role: "assistant", content: "Hi" },
+      { role: "system", content: "Depth0" },
+    ],
+  }, { provider: "vertex", model: "gemini-4-hydrogen", sessionId: "test-1" })
+
+  const reply1 = await runStream(stOpts)
+  assert.equal(reply1, "Retried OK")
+  assert.equal(captured.length, 2)
+  assert.equal(warns.length, 1)
+
+  const req1 = captured[0]
+  assert.deepEqual(req1.messages.map((m) => m.role), ["system", "user", "system", "assistant", "system"])
+  assert.equal(req1.messages[0].content, "Main")
+  assert.equal(req1.messages[2].content, "Mid")
+  assert.equal(req1.messages[4].content, "Depth0")
+  assert.equal(req1.messages[1].content[0].type, "image_url")
+  assert.equal(req1.messages[1].content[0].image_url.url, "https://example.com/a.png")
+  assert.equal(req1.max_tokens, 65536)
+  assert.equal(req1.reasoning_effort, "max")
+  assert.equal(req1.top_p, 0.98)
+  assert.equal(req1.tool_choice, "required")
+  assert.deepEqual(req1.response_format, { type: "json_object" })
+  assert.equal(req1.seed, 42)
+
+  const req2 = captured[1]
+  assert.deepEqual(req2.messages.map((m) => m.role), ["user", "user", "user", "assistant", "user"])
+  assert.equal(req2.messages[0].content, "Main")
+  assert.equal(req2.messages[2].content, "Mid")
+  assert.equal(req2.messages[4].content, "Depth0")
+
+  // Case 2: 直接传 options.system 兜底 + high + 非法 effort 剥离
+  captured.length = 0
+  chatCalls = 0
+  scenario = "ok"
+  await runStream({
+    provider: "vertex",
+    model: "gemini-3.5-flash",
+    system: "Direct sys",
+    messages: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+    reasoningEffort: "high",
+  })
+  assert.equal(captured[0].messages[0].role, "system")
+  assert.equal(captured[0].messages[0].content, "Direct sys")
+  assert.equal(captured[0].reasoning_effort, "high")
+
+  captured.length = 0
+  await runStream({
+    provider: "vertex",
+    model: "gemini-3.5-flash",
+    messages: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+    reasoningEffort: "none",
+  })
+  assert.equal("reasoning_effort" in captured[0], false)
+
+  // Case 3: 降级重试后仍空流必须抛 EMPTY_RESPONSE
+  scenario = "always-empty"
+  captured.length = 0
+  await assert.rejects(
+    () => runStream({
+      provider: "vertex",
+      model: "gemini-3.5-flash",
+      system: "Sys",
+      messages: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+    }),
+    (err) => err && err.code === "EMPTY_RESPONSE",
+  )
+  assert.equal(captured.length, 2)
+
+  // Case 4: listModels / listAllModels 元数据与 gemini-4-neon 同步
+  const listed = await adapter.listModels("vertex")
+  const all = adapter.listAllModels()
+  assert.ok(listed.length > 0 && listed.every((m) => m.contextWindow > 0 && m.maxTokens > 0 && Array.isArray(m.inputModalities)))
+  assert.ok(all.length === listed.length && all.every((m) => m.contextWindow > 0 && m.maxTokens > 0))
+  const neonListed = listed.find((m) => m.id === "gemini-4-neon")
+  const neonAll = all.find((m) => m.id === "gemini-4-neon")
+  assert.ok(neonListed && Array.isArray(neonListed.effortOptions) && neonListed.effortOptions.length > 0)
+  assert.ok(neonAll && Array.isArray(neonAll.effortOptions) && neonAll.effortOptions.length > 0)
+  assert.ok(VERTEX_DEFAULT_MODELS.includes("gemini-4-neon"))
+  globalThis.fetch = origFetch
+' && ok "Vertex 渠道行为回归测试通过" || bad "Vertex 渠道行为回归测试失败"
+
+echo "⑨ Gemini VALIDATION_REQUIRED 验证链接提取与非缓存/不误判冷却回归…"
+node --import tsx/esm --input-type=module -e '
+  import assert from "node:assert/strict"
+  import { credentialRef } from "@deepseek-ai/dsh-credentials"
+  import { GeminiAdapter } from "./vendor/src/gemini-adapter.ts"
+  import {
+    clearGeminiCreditCache,
+    extractGeminiValidationUrl,
+    fetchGeminiCreditBalance,
+  } from "./vendor/src/gemini-credits.ts"
+  import { GEMINI } from "./vendor/src/gemini.ts"
+
+  const sample403 = JSON.stringify({
+    error: {
+      code: 403,
+      message: "Verify your account to continue.",
+      status: "PERMISSION_DENIED",
+      details: [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          reason: "VALIDATION_REQUIRED",
+          metadata: {
+            validation_url: "https://accounts.google.com/v3/signin/continue?plt=TEST123",
+            validation_url_link_text: "Verify your account",
+          },
+        },
+        {
+          "@type": "type.googleapis.com/google.rpc.Help",
+          links: [
+            { description: "Learn more", url: "https://support.google.com/accounts?p=al_alert" },
+            { description: "Verify your account", url: "https://accounts.google.com/fallback" },
+          ],
+        },
+      ],
+    },
+  })
+
+  assert.deepEqual(extractGeminiValidationUrl(sample403), {
+    url: "https://accounts.google.com/v3/signin/continue?plt=TEST123",
+    linkText: "Verify your account",
+  })
+
+  // 拒绝非 http/https 伪协议
+  assert.equal(
+    extractGeminiValidationUrl(JSON.stringify({
+      error: { details: [{ metadata: { validation_url: "javascript:alert(1)" } }] },
+    })),
+    undefined,
+  )
+
+  // loadCodeAssist ineligibleTiers 兜底
+  const lcaOnly = JSON.stringify({
+    ineligibleTiers: [{
+      reasonCode: "VALIDATION_REQUIRED",
+      validationUrl: "https://accounts.google.com/v3/signin/continue?plt=LCA456",
+      validationUrlLinkText: "Verify your account",
+    }],
+  })
+  assert.equal(extractGeminiValidationUrl(lcaOnly)?.url, "https://accounts.google.com/v3/signin/continue?plt=LCA456")
+
+  // fetchGeminiCreditBalance 命中 VALIDATION_REQUIRED 不应写入 60s 缓存
+  clearGeminiCreditCache()
+  let quotaCalls = 0
+  const cred = { access_token: "tok-val", cloudaicompanionProject: "aicode-consumers" }
+  const mockFetcher = async (url) => {
+    const u = String(url)
+    if (u.includes("retrieveUserQuotaSummary")) {
+      quotaCalls += 1
+      if (quotaCalls === 1) return new Response(sample403, { status: 403 })
+      return new Response(JSON.stringify({
+        groups: [{
+          buckets: [{
+            bucketId: "gemini-5h",
+            window: "5h",
+            resetTime: "2030-01-01T00:00:00Z",
+            remainingFraction: 0.9,
+          }],
+        }],
+      }), { status: 200 })
+    }
+    return new Response("{}", { status: 200 })
+  }
+
+  const first = await fetchGeminiCreditBalance(cred, GEMINI, { fetcher: mockFetcher })
+  assert.equal(first.balance, null)
+  assert.equal(first.validationUrl, "https://accounts.google.com/v3/signin/continue?plt=TEST123")
+  assert.match(first.error ?? "", /VALIDATION_REQUIRED/)
+
+  const second = await fetchGeminiCreditBalance(cred, GEMINI, { fetcher: mockFetcher })
+  assert.equal(quotaCalls, 2)
+  assert.ok(second.balance !== null && second.balance.total === 90)
+
+  // GeminiAdapter 单账号 403 VALIDATION_REQUIRED：必须抛 FORBIDDEN 并保留完整 URL，且不标限流冷却
+  let markedCooldown = false
+  const fakePool = {
+    async findAccountIdByCredential() { return "acct-1" },
+    async updateModelRateLimit() { markedCooldown = true },
+    async getAvailableAccount() { return null },
+  }
+  const adapter = new GeminiAdapter({
+    credentialRef: credentialRef("GEMINI_TEST"),
+    resolveCredential: async () => cred,
+    refresh: async () => {},
+    accountPool: fakePool,
+    project: "aicode-consumers",
+    fetchImpl: async () => new Response(sample403, { status: 403 }),
+  })
+  await assert.rejects(
+    async () => {
+      for await (const _ of adapter.stream({
+        provider: "gemini",
+        model: "gemini-3.8-flash",
+        messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      })) { /* noop */ }
+    },
+    (err) => err
+      && err.code === "FORBIDDEN"
+      && String(err.message).includes("https://accounts.google.com/v3/signin/continue?plt=TEST123"),
+  )
+  assert.equal(markedCooldown, false)
+' && ok "Gemini 验证链接与不误判冷却回归测试通过" || bad "Gemini 验证链接与不误判冷却回归测试失败"
 
 echo
 if [ "$FAIL" -eq 0 ]; then echo "✅ 自检全通过"; else echo "❌ $FAIL 项失败"; fi

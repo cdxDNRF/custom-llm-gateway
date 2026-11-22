@@ -113,7 +113,8 @@ body {
   border: 1px solid var(--border); border-radius: var(--radius-sm);
   padding: 6px 13px; font-size: 13px; cursor: pointer; font-family: inherit;
   transition: background .15s, border-color .15s, transform .1s;
-  white-space: nowrap;
+  white-space: nowrap; text-decoration: none;
+  display: inline-flex; align-items: center; justify-content: center;
 }
 .btn:hover { background: var(--surface-3); border-color: #38404f; }
 .btn:active { transform: translateY(1px); }
@@ -244,11 +245,12 @@ main { max-width: 1500px; margin: 0 auto; padding: 22px 24px 60px; }
 
 .endpoints { display: flex; flex-direction: column; gap: 10px; }
 .endpoint {
-  display: flex; align-items: center; gap: 14px;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px;
   background: var(--surface-1); border: 1px solid var(--border-soft);
   border-radius: var(--radius); padding: 12px 15px;
 }
-.endpoint > div { min-width: 0; flex: 1; }
+.endpoint > div { min-width: 0; flex: 1 1 220px; overflow-wrap: anywhere; }
+.endpoint-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex-shrink: 0; }
 .endpoint-label { font-size: 13.5px; font-weight: 560; }
 .endpoint-note { color: var(--text-dim); font-size: 12px; margin-top: 3px; line-height: 1.65; }
 .endpoint code {
