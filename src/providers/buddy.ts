@@ -15,7 +15,13 @@ import type { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { BuddyAuth, createPoolRefresh, BUDDY_CREDENTIAL_REF } from '../../vendor/src/buddy-auth.js'
 import { BuddyAdapter } from '../../vendor/src/buddy-adapter.js'
 import { AccountPool } from '../../vendor/src/account-pool.js'
-import { fetchAuthState, decorateLoginUrl, runBuddyLoginFlow } from '../../vendor/src/buddy-oauth.js'
+import {
+  fetchAuthState,
+  decorateLoginUrl,
+  isBuddyCatalogComplete,
+  runBuddyLoginFlow,
+} from '../../vendor/src/buddy-oauth.js'
+import { invalidateCatalogCache } from '../../vendor/src/model-catalog.js'
 import {
   credentialExpiresAtMs,
   isRefreshable,
@@ -28,6 +34,7 @@ import {
   clearAllModelsDisabled,
   listModelsWithState,
   refreshModels,
+  resetCatalogCooldown,
   resetLimits,
   retest,
 } from '../core/provider-common.js'
@@ -93,6 +100,7 @@ export class BuddyProvider implements Provider {
     this.displayName = deps.product.displayName
     this.defaultRef = deps.product.defaultCredentialRef ?? BUDDY_CREDENTIAL_REF
     this.auth = new BuddyAuth(gateway.ctx as never, { product: deps.product })
+    this.auth.lastCatalogOutcome = { scopedOk: false, configOk: false }
 
     this.capabilities = {
       login: true,
@@ -126,6 +134,10 @@ export class BuddyProvider implements Provider {
       },
       refresh: createPoolRefresh(pool, deps.product.id, this.auth),
       fetchRemoteModels: () => this.auth.fetchModels(pool),
+      catalogComplete: () => {
+        const outcome = this.auth.lastCatalogOutcome
+        return outcome === undefined ? undefined : isBuddyCatalogComplete(outcome)
+      },
       accountPool: pool,
       product: deps.product,
     }) as LlmAdapter
@@ -197,6 +209,7 @@ export class BuddyProvider implements Provider {
           expiresAt: credential ? credentialExpiresAtMs(credential) : undefined,
           refreshable: credential !== undefined && isRefreshable(credential),
         })
+        this.invalidateCatalog()
         this.gateway.logger.info(`账号 ${id} 登录成功（${credential?.nickname || '未知昵称'}）`)
         return { ok: true as const }
       })
@@ -215,6 +228,12 @@ export class BuddyProvider implements Provider {
     const target = accounts.find((a) => a.id === accountId)
     if (target) this.gateway.credentials.delete(target.credentialRef)
     await this.pool.removeAccount(accountId)
+    this.invalidateCatalog()
+  }
+
+  private invalidateCatalog(): void {
+    resetCatalogCooldown(this.adapter)
+    invalidateCatalogCache(this.id)
   }
 
   async setAccountEnabled(accountId: string, enabled: boolean): Promise<void> {

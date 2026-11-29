@@ -413,6 +413,212 @@ node --import tsx/esm --input-type=module -e '
   assert.equal(markedCooldown, false)
 ' && ok "Gemini 验证链接与不误判冷却回归测试通过" || bad "Gemini 验证链接与不误判冷却回归测试失败"
 
+echo "⑩ refreshModels 重拉目录回归（buddy / codearts / officeace 不退化且可重拉）…"
+node --import tsx/esm --input-type=module -e '
+  import assert from "node:assert/strict"
+  import { credentialRef } from "@deepseek-ai/dsh-credentials"
+  import { BuddyAdapter } from "./vendor/src/buddy-adapter.ts"
+  import { CodeArtsAdapter } from "./vendor/src/llm-adapter.ts"
+  import { OfficeAceAdapter } from "./vendor/src/officeace-adapter.ts"
+  import { CODEBUDDY } from "./vendor/src/product.ts"
+  import { refreshModels } from "./src/core/provider-common.ts"
+
+  // 1) BuddyAdapter: TTL 内点「重拉」不能退化成 16 个静态兜底模型，且必须同步到上游新增模型；
+  //    拉取失败时必须保留上一次完整目录，且处于失败冷却中点「重拉」也能立即重试。
+  let buddyPhase = "initial"
+  const buddyCred = { access_token: "tok-buddy", uid: "u1" }
+  const buddy = new BuddyAdapter({
+    credentialRef: credentialRef("BUDDY_TEST"),
+    resolveCredential: async () => buddyCred,
+    refresh: async () => {},
+    product: CODEBUDDY,
+    fetchRemoteModels: async () => {
+      if (buddyPhase === "initial") {
+        return [{ id: "glm-5.3", name: "GLM-5.3", contextWindow: 1_000_000, supportsImages: true, agentReferenced: true }]
+      }
+      if (buddyPhase === "updated") {
+        return [
+          { id: "glm-5.3", name: "GLM-5.3", contextWindow: 1_000_000, supportsImages: true, agentReferenced: true },
+          { id: "glm-5.4", name: "GLM-5.4", contextWindow: 1_000_000, maxOutputTokens: 32_768, supportsImages: true, agentReferenced: true },
+        ]
+      }
+      if (buddyPhase === "fail") {
+        return []
+      }
+      return [
+        { id: "glm-5.3", name: "GLM-5.3", contextWindow: 1_000_000, supportsImages: true, agentReferenced: true },
+        { id: "glm-5.4", name: "GLM-5.4", contextWindow: 1_000_000, maxOutputTokens: 32_768, supportsImages: true, agentReferenced: true },
+        { id: "glm-5.5", name: "GLM-5.5", contextWindow: 1_000_000, supportsImages: true, agentReferenced: true },
+      ]
+    },
+  })
+
+  const b1 = await buddy.listModels("buddy")
+  assert.ok(b1.some((m) => m.id === "glm-5.3"))
+  assert.equal(b1.some((m) => m.id === "glm-5.4"), false)
+
+  buddyPhase = "updated"
+  const r2 = await refreshModels(buddy, "buddy")
+  assert.equal(r2.count, b1.length + 1)
+  assert.ok(buddy.listAllModels().some((m) => m.id === "glm-5.4"))
+
+  buddyPhase = "fail"
+  const r3 = await refreshModels(buddy, "buddy")
+  assert.equal(r3.count, r2.count)
+  assert.ok(buddy.listAllModels().some((m) => m.id === "glm-5.4"))
+
+  // 刚失败（正处于 30s catalogGate 冷却）时手动重拉仍应立即生效
+  buddyPhase = "recovered"
+  const r4 = await refreshModels(buddy, "buddy")
+  assert.equal(r4.count, r2.count + 1)
+  assert.ok(buddy.listAllModels().some((m) => m.id === "glm-5.5"))
+
+  // 2) CodeArtsAdapter: 同款 remoteComplete && isCatalogFreshFor 形态不能在重拉后退化
+  let codeartsUpdated = false
+  const codearts = new CodeArtsAdapter({
+    credentialRef: credentialRef("CODEARTS_TEST"),
+    resolveCredential: async () => ({ accessKey: "ak", secretKey: "sk", region: "cn" }),
+    refresh: async () => {},
+    fetchRemoteModels: async () => (
+      codeartsUpdated
+        ? [{ id: "deepseek-v4.1-flash", name: "DeepSeek-V4.1-Flash" }, { id: "new-codearts-model", name: "New" }]
+        : [{ id: "deepseek-v4.1-flash", name: "DeepSeek-V4.1-Flash" }]
+    ),
+  })
+  const c1 = await codearts.listModels("codearts")
+  assert.equal(c1.some((m) => m.id === "new-codearts-model"), false)
+  codeartsUpdated = true
+  await refreshModels(codearts, "codearts")
+  assert.ok(codearts.listAllModels().some((m) => m.id === "new-codearts-model"))
+
+  // 3) OfficeAceAdapter: 无 refresh() 的 isCatalogFreshFor 适配器重拉必须真正重新探测
+  let probeCalls = 0
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/v2/models")) {
+      probeCalls += 1
+      return new Response("{}", { status: 200 })
+    }
+    return new Response("{}", { status: 200 })
+  }
+  try {
+    const officeace = new OfficeAceAdapter({
+      credentialProvider: async () => ({ access_token: "oa-tok", expires_at: Date.now() + 3_600_000 }),
+      refresh: async () => {},
+    })
+    await officeace.listModels("officeace")
+    assert.equal(probeCalls, 1)
+    await refreshModels(officeace, "officeace")
+    assert.equal(probeCalls, 2)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+' && ok "refreshModels 重拉目录回归测试通过" || bad "refreshModels 重拉目录回归测试失败"
+
+echo "⑪ Gemini Web 渠道回归（Cookie 校验 / CiteFilter 流式去引用 / 思考档位折叠与路由）…"
+node --import tsx/esm --input-type=module -e '
+  import assert from "node:assert/strict"
+  import {
+    parseGeminiWebCookie,
+    parseGeminiWebSignIn,
+    GEMINI_WEB_PINS,
+  } from "./src/providers/geminiweb-backend.ts"
+  import {
+    GeminiWebAdapter,
+    GeminiWebCiteFilter,
+    buildGeminiWebCatalog,
+    resolveGeminiWebModelId,
+  } from "./src/providers/geminiweb-adapter.ts"
+
+  // 1) Cookie 解析与 OSID 必填校验
+  const fullCookie = "SID=a; HSID=b; SSID=c; APISID=d; SAPISID=e; __Secure-1PSID=f; OSID=g"
+  const signedIn = parseGeminiWebSignIn(JSON.stringify({ cookie: fullCookie, authuser: 4 }))
+  assert.equal(signedIn.authuser, 4)
+  assert.ok(signedIn.cookie.includes("OSID=g"))
+  assert.throws(() => parseGeminiWebCookie("SID=a; HSID=b; SSID=c; APISID=d; SAPISID=e; __Secure-1PSID=f"), /OSID/)
+  assert.ok(GEMINI_WEB_PINS["win32-x64"]?.sha256.length === 64)
+
+  // 2) 模型折叠（-thinking / -thinking-medium）与档位选择映射
+  const catalog = buildGeminiWebCatalog([
+    "gemini-4-hydrogen",
+    "gemini-4-hydrogen-thinking",
+    "gemini-4-argon",
+    "gemini-4-argon-thinking-medium",
+    "gemini-4-argon-thinking",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-image",
+  ])
+  assert.deepEqual(catalog.entries.map((e) => e.id), [
+    "gemini-4-hydrogen",
+    "gemini-4-argon",
+    "gemini-3.5-flash-lite",
+  ])
+  assert.deepEqual(catalog.entries[0].effortOptions, ["low", "high"])
+  assert.deepEqual(catalog.entries[1].effortOptions, ["low", "medium", "high"])
+  assert.equal(resolveGeminiWebModelId("gemini-4-hydrogen", "high", catalog.allIds), "gemini-4-hydrogen-thinking")
+  assert.equal(resolveGeminiWebModelId("gemini-4-hydrogen", "low", catalog.allIds), "gemini-4-hydrogen")
+  assert.equal(resolveGeminiWebModelId("gemini-4-argon", "medium", catalog.allIds), "gemini-4-argon-thinking-medium")
+
+  // 3) CiteFilter 跨 chunk 剥离 [cite_start] 与 [cite: 1, 2]
+  const filter = new GeminiWebCiteFilter()
+  const out = filter.push("Hello [cite_st") + filter.push("art]world [ci") + filter.push("te: 1, 2]!") + filter.flush()
+  assert.equal(out, "Hello world!")
+
+  // 4) GeminiWebAdapter listModels / stream / cite 清理与 reasoningEffort 映射回归
+  let capturedBody = null
+  const mockBackend = {
+    isInstalled: () => true,
+    ensureRunning: async () => {},
+    endpoint: () => ({ origin: "http://127.0.0.1:8083", baseURL: "http://127.0.0.1:8083/v1", apiKey: "gw_test", adminToken: "adm" }),
+  }
+  const fakePool = {
+    async listAccounts() { return [{ id: "acc-1", provider: "geminiweb", enabled: true }] },
+    disabledModelsFor() { return undefined },
+    providerClosedFor() { return false },
+  }
+  const adapter = new GeminiWebAdapter({
+    backend: mockBackend,
+    accountPool: fakePool,
+    fetcher: async (url, init) => {
+      if (String(url).endsWith("/models")) {
+        return new Response(JSON.stringify({
+          data: [
+            { id: "gemini-4-hydrogen" },
+            { id: "gemini-4-hydrogen-thinking" },
+            { id: "gemini-3.6-flash" },
+          ],
+        }), { status: 200, headers: { "content-type": "application/json" } })
+      }
+      capturedBody = JSON.parse(String(init.body))
+      const sse = [
+        "data: " + JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "Think [cite: 1]" } }] }) + "\n\n",
+        "data: " + JSON.stringify({ choices: [{ index: 0, delta: { content: "Answer [ci" } }] }) + "\n\n",
+        "data: " + JSON.stringify({ choices: [{ index: 0, delta: { content: "te: 2] ok" }, finish_reason: "stop" }] }) + "\n\n",
+        "data: [DONE]\n\n",
+      ].join("")
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })
+    },
+  })
+
+  const listed = await adapter.listModels("geminiweb")
+  assert.deepEqual(listed.map((m) => m.id), ["gemini-4-hydrogen", "gemini-3.6-flash"])
+  let text = ""
+  let reasoning = ""
+  for await (const c of adapter.stream({
+    provider: "geminiweb",
+    model: "gemini-4-hydrogen",
+    reasoningEffort: "high",
+    messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+  })) {
+    if (c.type === "text-delta") text += c.text
+    if (c.type === "reasoning-delta") reasoning += c.text
+  }
+  assert.equal(capturedBody.model, "gemini-4-hydrogen-thinking")
+  assert.equal(text, "Answer ok")
+  assert.equal(reasoning, "Think")
+' && ok "Gemini Web 渠道回归测试通过" || bad "Gemini Web 渠道回归测试失败"
+
 echo
 if [ "$FAIL" -eq 0 ]; then echo "✅ 自检全通过"; else echo "❌ $FAIL 项失败"; fi
 exit "$FAIL"

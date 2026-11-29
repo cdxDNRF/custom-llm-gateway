@@ -26,3 +26,6 @@ gemini.env
 
 # 快捷方式（曾在测试时误入项目目录）
 *.lnk
+
+# Gemini Web 后端二进制与账号库（含 Cookie，绝不入库）
+data/

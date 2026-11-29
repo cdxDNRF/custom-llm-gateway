@@ -136,6 +136,8 @@ class GenericImpl extends GenericProviderBase implements Provider {
   readonly loginImpl: (nickname?: string) => Promise<LoginStart>
   readonly submitLoginImpl: ((input: LoginSubmit) => Promise<{ ok: boolean; error?: string }>) | undefined
   readonly refreshModelsImpl: (() => Promise<{ count: number }>) | undefined
+  readonly removeAccountImpl: ((accountId: string, credentialRaw: string | undefined) => Promise<void>) | undefined
+  readonly disposeImpl: (() => Promise<void> | void) | undefined
 
   constructor(init: {
     id: string
@@ -155,6 +157,8 @@ class GenericImpl extends GenericProviderBase implements Provider {
      * 需要自己的实现，通用路径对它无事可做。
      */
     refreshModelsImpl?: () => Promise<{ count: number }>
+    removeAccountImpl?: (accountId: string, credentialRaw: string | undefined) => Promise<void>
+    disposeImpl?: () => Promise<void> | void
     refreshAll: () => Promise<void>
     queryBalance?: () => Promise<BalanceView | undefined>
     checkin?: () => Promise<CheckinResult>
@@ -170,12 +174,24 @@ class GenericImpl extends GenericProviderBase implements Provider {
     this.loginImpl = init.loginImpl
     this.submitLoginImpl = init.submitLoginImpl
     this.refreshModelsImpl = init.refreshModelsImpl
+    this.removeAccountImpl = init.removeAccountImpl
+    this.disposeImpl = init.disposeImpl
   }
 
   /** 「重拉模型目录」：有专用实现走它，否则退回通用路径。 */
   async refreshModels(): Promise<{ count: number }> {
     if (this.refreshModelsImpl !== undefined) return this.refreshModelsImpl()
     return super.refreshModels()
+  }
+
+  override async removeAccount(accountId: string): Promise<void> {
+    if (this.removeAccountImpl !== undefined) {
+      const accounts = await this.pool.listAccounts(this.id)
+      const target = accounts.find((a) => a.id === accountId)
+      const raw = target ? this.gateway.credentials.get(target.credentialRef) : undefined
+      await this.removeAccountImpl(accountId, raw)
+    }
+    await super.removeAccount(accountId)
   }
 
   async startLogin(nickname?: string): Promise<LoginStart> {
@@ -194,7 +210,8 @@ class GenericImpl extends GenericProviderBase implements Provider {
   }
 
   async dispose(): Promise<void> {
-    // 各 Auth 的 stop 由工厂闭包持有（见 create* 工厂）。
+    // 各 Auth / 托管子进程的 stop 由工厂闭包注入；默认无操作。
+    await this.disposeImpl?.()
   }
 }
 
@@ -1617,6 +1634,133 @@ export async function createVertexProvider(
     },
     refreshAll: async () => {
       // 服务账号无过期概念（private_key 长期有效，access_token 由 adapter 自动续期）。
+    },
+  })
+}
+
+// ───────────────────────── Gemini Web（网页端 Cookie） ─────────────────────────
+
+/**
+ * **Gemini Web 渠道**（2026-11-29，参考并集成 `BUKOWSKIREAL/magpie-gemini-web`）。
+ *
+ * 复用开源后端 `gemini-web2api-go`（固定版本 `4.33.0-magpie.1` + SHA-256 校验，
+ * 数据与二进制存放于 `<仓库根>/data/gemini-web`），用浏览器 `gemini.google.com` 的
+ * 登录态 Cookie 调用 Gemini 网页版（Pro / Ultra）订阅额度。
+ */
+export async function createGeminiWebProvider(
+  dataDir: string,
+  logLevel?: 'debug' | 'info' | 'warn' | 'error',
+): Promise<Provider> {
+  const { gateway, pool } = await makeBase('geminiweb', dataDir, logLevel)
+  const { resolveGeminiProxy } = await import('../core/gemini-proxy.js')
+  const {
+    GeminiWebBackend,
+    parseGeminiWebSignIn,
+    resolveGeminiWebDataDir,
+  } = await import('./geminiweb-backend.js')
+  const { GeminiWebAdapter } = await import('./geminiweb-adapter.js')
+
+  const proxy = resolveGeminiProxy(dataDir)
+  if (proxy === undefined) {
+    gateway.logger.warn(
+      'Gemini Web 未检测到代理（gemini.env 的 PROXY= 或 GATEWAY_GEMINI_PROXY）：'
+      + '后端不读系统代理，国内环境登录/请求会超时。',
+    )
+  } else {
+    gateway.logger.info(`Gemini Web 代理已配置：${proxy}`)
+  }
+
+  const backend = new GeminiWebBackend({
+    dataDir: resolveGeminiWebDataDir(),
+    ...(proxy === undefined ? {} : { proxy }),
+    log: {
+      info: (message: string) => gateway.logger.info(message),
+      warn: (message: string) => gateway.logger.warn(message),
+    },
+  })
+
+  const adapter = new GeminiWebAdapter({
+    backend,
+    accountPool: pool,
+    warn: (message: string) => gateway.logger.warn(message),
+  })
+
+  return new GenericImpl({
+    id: 'geminiweb',
+    displayName: 'Gemini Web',
+    capabilities: {
+      login: true, dailyCheckin: false, balance: false,
+      permanentLock: false, multiAccount: true, refresh: false,
+    },
+    adapter: adapter as LlmAdapter,
+    pool,
+    gateway,
+    loginImpl: async () => ({
+      loginUrl: '',
+      accountId: '',
+      completed: Promise.resolve({ ok: true }),
+      input: {
+        placeholder: '粘贴 gemini.google.com 请求头 cookie（或 {"cookie":"...","authuser":0}）',
+        hint: '打开浏览器无痕窗口登录 https://gemini.google.com → F12 Network 选任意 gemini.google.com 请求 → '
+          + 'Request Headers 复制整行 cookie（必须含 OSID）。多账号窗口地址如 /u/4/app 请填 {"cookie":"...","authuser":4}。'
+          + '复制后直接关闭无痕窗口即可（不要点退出登录）。',
+      },
+    }),
+    submitLoginImpl: async ({ value }) => {
+      let parsed: { cookie: string; authuser: number }
+      try {
+        parsed = parseGeminiWebSignIn(value)
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+      const id = `geminiweb-${shortId()}`
+      const refName = `GEMINIWEB_ACCOUNT_${shortId().toUpperCase()}`
+      let imported: { id: number; detail: string }
+      try {
+        imported = await backend.importCookie(parsed.cookie, {
+          authuser: parsed.authuser,
+          label: `Gateway #${id.slice(-4)} (u/${parsed.authuser})`,
+        })
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+      await pool.addAccount({
+        id,
+        provider: 'geminiweb',
+        nickname: `Web u/${parsed.authuser} (#${imported.id})`,
+        enabled: true,
+        credentialRef: refName,
+        refreshable: false,
+        createdAt: Date.now(),
+      })
+      // 网关凭据只存后端账号 id 与 authuser，Cookie 本体仅存在后端数据库里。
+      await gateway.credentials.set(refName, JSON.stringify({
+        cookieId: imported.id,
+        authuser: parsed.authuser,
+      }))
+      await adapter.refresh().catch(() => {})
+      gateway.logger.info(`Gemini Web 账号 ${id} 已导入（backendId=${imported.id} u/${parsed.authuser}）`)
+      return { ok: true }
+    },
+    refreshModelsImpl: async () => {
+      await adapter.refresh()
+      const models = await adapter.listModels('geminiweb')
+      return { count: models.length }
+    },
+    removeAccountImpl: async (_accountId, raw) => {
+      if (raw === undefined) return
+      try {
+        const parsed = JSON.parse(raw) as { cookieId?: unknown }
+        if (typeof parsed.cookieId === 'number' && Number.isInteger(parsed.cookieId)) {
+          await backend.removeCookie(parsed.cookieId)
+        }
+      } catch { /* 非 JSON：跳过 */ }
+    },
+    disposeImpl: async () => {
+      await backend.stop()
+    },
+    refreshAll: async () => {
+      // Cookie 会话无自动 OAuth 续期；由后端维护与保活。
     },
   })
 }

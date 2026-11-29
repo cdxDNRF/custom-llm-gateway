@@ -2,7 +2,7 @@
 
 将多家平台及官方模型渠道统一包装为**本地 OpenAI / Anthropic 双协议兼容网关**，内置独立 Web 控制台、多账号池、用量统计与 Windows / WSL 双端运行脚本。
 
-> **上游参考说明**：本项目的认证逻辑、多账号池与多数渠道协议适配层**参考并复用**了开源项目 [deepseek-harness-codearts（dsh-codearts-auth）](https://gitee.com/iJetLi/deepseek-harness-codearts)（MIT 协议，源码位于 `vendor/`，详见 `vendor/SOURCE.md`）；在其基础上独立构建了本地 HTTP 网关、OpenAI ⇄ Anthropic 协议转换、Vertex AI 支持、原生搜索接管、可视化用量面板与本地客户端兼容修复。
+> **上游参考说明**：本项目的认证逻辑、多账号池与多数渠道协议适配层**参考并复用**了开源项目 [deepseek-harness-codearts（dsh-codearts-auth）](https://gitee.com/iJetLi/deepseek-harness-codearts)（MIT 协议，源码位于 `vendor/`，详见 `vendor/SOURCE.md`）；Gemini Web 渠道参考并集成了 [magpie-gemini-web](https://github.com/BUKOWSKIREAL/magpie-gemini-web)（MIT 协议）与 [gemini-web2api-go](https://github.com/zexadev/gemini-web2api-go) 后端；在其基础上独立构建了本地 HTTP 网关、OpenAI ⇄ Anthropic 协议转换、Vertex AI / Gemini Web 支持、原生搜索接管、可视化用量面板与本地客户端兼容修复。
 
 > ⚠️ **合规与风险提示**：部分渠道通过模拟官方客户端身份头调用未公开接口来复用个人订阅额度，**可能违反相应平台的用户协议并导致限流或封禁**。本项目仅限个人学习与测试，**请勿使用主力账号**，所有风险自负。
 
@@ -28,10 +28,10 @@ bash scripts/stop.sh         # 停止服务
 
 提供两套入口脚本（均支持后台常驻与崩溃自动重启，详情见 [docs/how-to-run.md](docs/how-to-run.md)）：
 
-- **直接运行在 Windows（推荐，省内存）**：使用 `scripts/windows-win/` 下的 `Start-Gateway-Win-Hidden.bat`（后台启动）、`Start-Gateway-Win.bat`（前台日志窗口）、`Status-Gateway-Win.bat`、`Stop-Gateway-Win.bat`，首次运行会自动依赖安装，说明见 `scripts/windows-win/README.md`。
+- **直接运行在 Windows（推荐，省内存）**：使用 `scripts/windows-win/` 下的 `Start-Gateway-Win-Silent.bat`（无窗口启动 + 系统托盘图标）、`Gateway-Tray-Win.bat`（单独拉起托盘：右键可重启/启停/关闭/看日志）、`Start-Gateway-Win-Hidden.bat`（后台 cmd）、`Start-Gateway-Win.bat`（前台日志窗口）、`Status-Gateway-Win.bat`、`Stop-Gateway-Win.bat`，首次运行会自动依赖安装，说明见 `scripts/windows-win/README.md`。
 - **运行在 WSL 中**：使用 `scripts/windows/` 下的 `Start-Gateway.bat`、`Status-Gateway.bat`、`Stop-Gateway.bat`、`Autostart-Gateway.bat`。
 
-> 两套方案共用同一组端口（`8790` 与 `3901–3919`），**同一时间只可运行其中一套**；两端的数据目录相互独立。
+> 两套方案共用同一组端口（`8790` 与 `3901–3920`），**同一时间只可运行其中一套**；两端的数据目录相互独立。
 
 ---
 
@@ -53,7 +53,7 @@ Web 控制台（`http://127.0.0.1:8790/`）提供：
 
 ---
 
-## 已支持渠道（19 家）
+## 已支持渠道（20 家）
 
 默认仅开启少数通用渠道，其余均可在控制台右上角「供应商开关」中按需开启：
 
@@ -78,10 +78,11 @@ Web 控制台（`http://127.0.0.1:8790/`）提供：
 | `build` | AI Studio Build | 3917 | 关 | ✅ | — | — | WebSocket 中继（上游已停用，界面隐藏） |
 | `aistudio` | AI Studio (API Key) | 3918 | 关 | ✅ | — | — | Gemini REST（亦提供 `/v1/decisions`） |
 | `vertex` | Vertex AI (GCP) | 3919 | 关 | ✅ | — | — | Service Account OAuth + `/endpoints/openapi` |
+| `geminiweb` | Gemini Web | 3920 | 关 | ✅ | — | — | 网页端 Cookie + 托管本地 `gemini-web2api-go` 后端 |
 
 ### 特殊渠道配置
 
-- **Google 系列（`gemini` / `aistudio` / `vertex`）代理与 OAuth**：
+- **Google 系列（`gemini` / `aistudio` / `vertex` / `geminiweb`）代理与 OAuth**：
   在数据目录放置 `gemini.env`（或设置环境变量 `GATEWAY_GEMINI_PROXY`）：
   ```ini
   PROXY=http://127.0.0.1:7897
@@ -89,6 +90,7 @@ Web 控制台（`http://127.0.0.1:8790/`）提供：
   CMDC_PAK_GOOGLE_CLIENT_ID=你的ClientID
   CMDC_PAK_GOOGLE_CLIENT_SECRET=你的ClientSecret
   ```
+- **Gemini Web（`geminiweb`）**：参考集成自 [magpie-gemini-web](https://github.com/BUKOWSKIREAL/magpie-gemini-web)，通过无痕窗口复制 `gemini.google.com` 的完整 `cookie` 请求头（需含 `OSID`）登录；Go 后端二进制（`4.33.0-magpie.1`）与账号库存放于 `data/gemini-web/`（已在 `.gitignore` 忽略），后续更新版本/哈希见 `src/providers/geminiweb-backend.ts`。
 - **Loomy（`loomy`）**：在数据目录放置 `loomy.env`，配置 `LOOMY_ACCESS_KEY_ID` 与 `LOOMY_ACCESS_KEY_SECRET`。
 
 ---
@@ -128,4 +130,5 @@ bash scripts/sync-vendor.sh   # 同步 vendor 上游更新（支持 --check）
 ## 许可与致谢
 
 - 网关自有代码采用 **MIT** 协议（见 `LICENSE`）。
-- 本项目认证与部分渠道底层适配**参考并复用**自 [deepseek-harness-codearts](https://gitee.com/iJetLi/deepseek-harness-codearts)（MIT 协议，详见 `vendor/LICENSE` 与 `vendor/SOURCE.md`）。
+- 认证与部分渠道底层适配**参考并复用**自 [deepseek-harness-codearts](https://gitee.com/iJetLi/deepseek-harness-codearts)（MIT 协议，详见 `vendor/LICENSE` 与 `vendor/SOURCE.md`）。
+- Gemini Web 渠道的后端封装、Cookie 校验、流式引用剥离与思考档位映射**参考并借鉴**自 [magpie-gemini-web](https://github.com/BUKOWSKIREAL/magpie-gemini-web)（MIT 协议）及其封装的 [gemini-web2api-go](https://github.com/zexadev/gemini-web2api-go)（便于后续跟随上游发布新模型与后端补丁）。

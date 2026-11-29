@@ -308,8 +308,9 @@ function attachLineField(card, provider) {
 const ICON_FALLBACK = {
   aistudio: 'gemini',
   build: 'gemini',
-  // Vertex AI 也是 Google 系（同一朵四色云），上游图标表没有它的 id
+  // Vertex AI / Gemini Web 也是 Google 系（同一朵四色云），上游图标表没有它的 id
   vertex: 'gemini',
+  geminiweb: 'gemini',
 }
 
 function providerIcon(id, cls) {

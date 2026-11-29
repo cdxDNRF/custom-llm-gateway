@@ -9,6 +9,7 @@
 import type { AccountPool } from '../../vendor/src/account-pool.js'
 import type { ProviderAccountEntry } from '../../vendor/src/types.js'
 import { retestAccount, retestAllAccounts } from '../../vendor/src/account-probe.js'
+import { invalidateCatalogCache } from '../../vendor/src/model-catalog.js'
 import type { ModelView, RetestResult } from './provider.js'
 
 /**
@@ -146,37 +147,59 @@ export async function clearAllModelsDisabled(pool: AccountPool, provider: string
  * 若上游将来改字段名，这里会安全退化为「什么都没清」（不抛错）——
  * 用 `/api/p/<id>/models` 观察数量是否变化即可发现。
  */
+/** 清除适配器上失败冷却窗口（catalogGate / catalogCooldownUntil），确保重拉不被冷却挡回。 */
+export function resetCatalogCooldown(adapter: unknown): void {
+  const target = adapter as {
+    catalogCooldownUntil?: unknown
+    catalogGate?: { reset?: () => void }
+  }
+  if (typeof target.catalogGate?.reset === 'function') {
+    target.catalogGate.reset()
+  }
+  if ('catalogCooldownUntil' in target && typeof target.catalogCooldownUntil === 'number') {
+    target.catalogCooldownUntil = 0
+  }
+}
+
+/**
+ * 重拉适配器的远端模型目录，并回到 `listModels()` 返回当前启用条数。
+ */
 export async function refreshModels(
   adapter: unknown,
   provider: string,
 ): Promise<{ count: number }> {
   const target = adapter as {
     listModels(id: string): Promise<readonly unknown[]>
+    refresh?: () => Promise<void>
     remoteModels?: unknown
     modelsCache?: unknown
     remoteMeta?: unknown
+    remoteComplete?: boolean
+    catalogAt?: number
+  }
+  resetCatalogCooldown(target)
+  // 自带 `refresh()` 的适配器（buddy / workbuddy / codearts / trae 等）：
+  // 应走适配器自身的 `refresh()`（置 `catalogAt = 0` 并安全重拉，失败时保留上次完整目录）。
+  // 若直接 `delete target.remoteModels`，仅判 `remoteComplete && isCatalogFreshFor` 的
+  // 适配器（buddy / workbuddy / codearts）会在 TTL 短路后返回 undefined，退化成静态兜底子集。
+  if (typeof target.refresh === 'function') {
+    await target.refresh()
+    const models = await target.listModels(provider)
+    return { count: models.length }
+  }
+  // 无 `refresh()` 的适配器：用 `invalidateCatalogCache` 使 TTL 判据失效，
+  // 同时清理旧式 `remoteModels` / `remoteMeta` / `remoteComplete` 缓存字段后重拉。
+  invalidateCatalogCache(provider)
+  if ('remoteComplete' in target) {
+    target.remoteComplete = false
+  }
+  if ('remoteModels' in target && 'catalogAt' in target) {
+    target.catalogAt = 0
   }
   delete target.remoteModels
-  // ⚠️ `remoteMeta` 必须一起清：它是 id→模型的映射，供能力判定（图片/推理/上下文）
-  // 使用。只清 `remoteModels` 而不清它，会出现「模型列表是新的、能力查的是旧的」
-  // 这种不一致（trae 的 inputModalitiesFor / reasoningConfigFor 都读它）。
-  //
-  // ⚠️⚠️ **必须重置为 `new Map()`，不能用 `delete`**（真实缺陷，2026-10-20）：
-  //    这些字段在 vendor 里的声明是
-  //      `private remoteMeta: ReadonlyMap<string, T> = new Map()`
-  //    —— **初始值就是空 Map，永不 undefined**。而 `delete` 会把它变成
-  //    `undefined`，于是刷新过程中任何读它的代码（如 buddy 的
-  //    `isFreeModel` 里 `this.remoteMeta.get(modelId)`）直接抛
-  //    `TypeError: Cannot read properties of undefined (reading 'get')`。
-  //
-  //    为什么以前没暴露：手动点「重拉」前用户通常先打开过模型管理页
-  //    （`listModels` 已填好 `remoteMeta`），时序上恰好躲过；
-  //    而**后台保鲜器是自动跑的**，撞上「已清空但尚未重新填充」的窗口概率高得多
-  //    —— 正是它把这个潜伏缺陷暴露了出来。
   if ('remoteMeta' in target) {
     target.remoteMeta = new Map()
   }
-  // `modelsCache` 的初始值在各家不同（多为 undefined），delete 是安全的。
   delete target.modelsCache
   const models = await target.listModels(provider)
   return { count: models.length }

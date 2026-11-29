@@ -250,10 +250,10 @@ export function toGenerateOptions(
   request: OpenAiChatRequest,
   context: ToGenerateOptionsContext,
 ): GenerateOptions {
-  const isVertex = context.provider === 'vertex'
+  const preserveOpenAiContext = context.provider === 'vertex' || context.provider === 'geminiweb'
   const { messages, system } = toDshMessages(request.messages ?? [], {
-    preserveImageUrls: isVertex,
-    preserveSystemMessages: isVertex,
+    preserveImageUrls: preserveOpenAiContext,
+    preserveSystemMessages: preserveOpenAiContext,
   })
   const tools = toDshTools(request.tools)
   const stop = typeof request.stop === 'string' ? [request.stop] : request.stop

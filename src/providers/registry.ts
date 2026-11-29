@@ -28,6 +28,7 @@ import {
   createOpencodeProvider,
   createAiStudioProvider,
   createVertexProvider,
+  createGeminiWebProvider,
 } from './extended.js'
 import { createAccioProvider, createOfficeAceProvider } from './extended.js'
 import { createBuildProvider } from './build.js'
@@ -346,6 +347,7 @@ function factoryFor(
     officeace: () => createOfficeAceProvider(dir, level),
     aistudio: () => createAiStudioProvider(dir, level),
     vertex: () => createVertexProvider(dir, level),
+    geminiweb: () => createGeminiWebProvider(dir, level),
     build: () => createBuildProvider(
       dir,
       level,
@@ -408,6 +410,7 @@ export async function createProviders(config: GatewayConfig): Promise<Provider[]
     () => createAiStudioProvider(dir, level),
     () => createBuildProviderBuild(config),
     () => createVertexProvider(dir, level),
+    () => createGeminiWebProvider(dir, level),
   ]
   const ids = PROVIDER_CATALOG.map((e) => e.id)
 

@@ -7,11 +7,13 @@
 
 | 文件 | 作用 |
 |---|---|
-| `Start-Gateway-Win-Hidden.bat` | **后台启动**（推荐，双击即用） |
+| `Start-Gateway-Win-Silent.bat` | **无窗口静默启动 + 系统托盘图标**（推荐，开机自启快捷方式用它） |
+| `Gateway-Tray-Win.bat` | **拉起系统托盘图标**（若网关未运行会顺带启动；右下角托盘可右键重启/启停/关闭/看日志） |
+| `Start-Gateway-Win-Hidden.bat` | 后台启动（cmd 窗口版本） |
 | `Start-Gateway-Win.bat` | 前台启动（窗口里看日志，关窗口=停止） |
 | `Status-Gateway-Win.bat` | 查看状态（服务/各供应商/账号数） |
 | `Stop-Gateway-Win.bat` | 停止 Windows 端 |
-| `_config.bat` 等下划线文件 | 被 *.bat 调用的内部实现，勿直接运行 |
+| `_config.bat` / `_*.ps1` | 内部实现，勿直接运行 |
 
 首次双击会自动 `pnpm install`。之后即点即用。
 

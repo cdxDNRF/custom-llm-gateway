@@ -95,6 +95,7 @@ export const PROVIDER_CATALOG: ProviderCatalogEntry[] = [
   //    vertex   = 服务账号 OAuth + **OpenAI 兼容端点** `/endpoints/openapi`
   //    ⇒ 三者额度池互不相同；vertex 的模型表也最宽（含 gemini-4-argon/carbon）
   { id: 'vertex',     displayName: 'Vertex AI (GCP)',       defaultPort: 3919, defaultEnabled: false, note: '粘贴 GCP Service Account JSON；走 OpenAI 兼容端点；含 gemini-4-argon；需 Clash 代理' },
+  { id: 'geminiweb',  displayName: 'Gemini Web',            defaultPort: 3920, defaultEnabled: false, note: '粘贴 gemini.google.com Cookie 使用网页版 Pro/Ultra 额度；自动管理本地 Go 后端（需代理）' },
 ]
 
 export function catalogEntry(id: string): ProviderCatalogEntry | undefined {
