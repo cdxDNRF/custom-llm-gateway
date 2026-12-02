@@ -133,8 +133,11 @@ function fmtExpiry(ms) {
    每勾一个模型就丢失搜索状态，批量操作时很难用。 */
 const modelFilter = new Map()
 
-/* 每个供应商卡片上「展开区」的当前视图：'' | 'models' | 'balance' */
+/* 每个供应商卡片上「展开区」的当前视图：'' | 'models' | 'balance' | 'check' */
 const expandedView = new Map()
+
+/* 最近一次状态检测结果缓存（provider id → ProviderCheckResult）。 */
+const checkResults = new Map()
 
 /**
  * 每个供应商卡片的**折叠状态**（true = 只显示线场 + 标题）。
@@ -364,6 +367,7 @@ function renderProvider(provider) {
     caps.multiAccount && '多账号',
     caps.dailyCheckin && '每日签到',
     caps.balance && '积分查询',
+    caps.check && '状态检测',
     caps.permanentLock && '锁定永久积分',
     caps.refresh && '自动续期',
   ].filter(Boolean).map((t) => `<span class="tag tag-on">${t}</span>`).join('')
@@ -417,6 +421,7 @@ function renderProvider(provider) {
       <button class="btn btn-sm btn-primary" data-act="login">＋ 新建账号</button>
       ${caps.balance ? '<button class="btn btn-sm" data-act="balance">查积分</button>' : ''}
       ${caps.dailyCheckin ? '<button class="btn btn-sm" data-act="checkin">一键签到</button>' : ''}
+      ${caps.check ? '<button class="btn btn-sm" data-act="check">检测</button>' : ''}
       <button class="btn btn-sm" data-act="models">模型管理</button>
       <button class="btn btn-sm" data-act="refresh">续期</button>
       <button class="btn btn-sm" data-act="more">更多 ▾</button>
@@ -472,6 +477,7 @@ function renderProvider(provider) {
             ${account.enabled ? '已启用' : '已停用'} ·
             ${account.refreshable ? escapeHtml(fmtExpiry(account.expiresAt)) : '不可续期'}
           </div>
+          ${account.health ? `<div class="account-sub ${account.health.ok ? 'log-ok' : 'log-warn'}">${escapeHtml(account.health.statusText)}${account.health.checkedAt ? `（${fmtTime(account.health.checkedAt)}）` : ''}</div>` : ''}
           ${limited ? `<div class="account-sub log-warn">限流：${limitList || '（标记已过期，可重置）'}</div>` : ''}
         </div>
         <div class="account-actions">
@@ -553,6 +559,15 @@ function renderProvider(provider) {
           expandedView.set(provider.id, 'balance')
           await renderExtra(provider, extraBox, 'balance')
           break
+        case 'check': {
+          toast('正在检测后端、代理与账号登录态（约 3–10 秒）…')
+          const { result } = await api(`/api/p/${provider.id}/check`, { method: 'POST', body: '{}' })
+          checkResults.set(provider.id, result)
+          expandedView.set(provider.id, 'check')
+          toast(result.summary || (result.ok ? '检测通过' : '检测异常'), result.ok ? 'ok' : 'err')
+          await load()
+          break
+        }
         case 'models':
           expandedView.set(provider.id, 'models')
           await renderExtra(provider, extraBox, 'models')
@@ -731,6 +746,17 @@ async function renderExtra(provider, box, kind) {
       const { balance } = await api(`/api/p/${provider.id}/balance`)
       if (stale()) return
       box.innerHTML = renderBalance(balance)
+      return
+    }
+    if (kind === 'check') {
+      let result = checkResults.get(provider.id)
+      if (!result) {
+        const resp = await api(`/api/p/${provider.id}/check`, { method: 'POST', body: '{}' })
+        if (stale()) return
+        result = resp.result
+        checkResults.set(provider.id, result)
+      }
+      box.innerHTML = renderCheckResult(result)
       return
     }
     const { models } = await api(`/api/p/${provider.id}/models`)
@@ -931,6 +957,34 @@ function renderBalance(balance) {
          <span class="endpoint-label"><b>合计</b></span>
          <code>${balance.total} ${unit}</code>
        </div>`
+  return header + items
+}
+
+function renderCheckResult(result) {
+  if (!result) return '<div class="empty">尚无检测结果，请点击上方「检测」</div>'
+  const headerTag = result.ok
+    ? '<span class="tag tag-ok">可用</span>'
+    : '<span class="tag tag-err">异常</span>'
+  const checkedAtText = result.checkedAt ? ` · ${fmtTime(result.checkedAt)}` : ''
+  const header = `
+    <div class="endpoint" style="margin-bottom:6px">
+      <div>
+        <div class="endpoint-label">${headerTag} ${escapeHtml(result.summary || '')}</div>
+        <div class="endpoint-note">检测时间${checkedAtText}</div>
+      </div>
+    </div>`
+  const items = (result.items || []).map((item) => {
+    const tag = item.ok
+      ? '<span class="tag tag-ok">正常</span>'
+      : '<span class="tag tag-err">异常</span>'
+    return `
+      <div class="endpoint">
+        <div>
+          <div class="endpoint-label">${tag} ${escapeHtml(item.name)}</div>
+          <div class="endpoint-note">${escapeHtml(item.detail)}</div>
+        </div>
+      </div>`
+  }).join('')
   return header + items
 }
 

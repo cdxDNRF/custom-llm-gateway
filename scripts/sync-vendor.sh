@@ -102,8 +102,8 @@ fi
 GEMINI_OAUTH="$HERE/vendor/src/gemini-oauth.ts"
 if [ -f "$GEMINI_OAUTH" ]; then
   # 清空单行赋值的字面量；保留类型/结构，注释另行保留。
-  sed -i -E "s/(GEMINI_DEFAULT_CLIENT_ID *= *)'[^']*'/\1''/" "$GEMINI_OAUTH"
-  sed -i -E "s/(GEMINI_DEFAULT_CLIENT_SECRET *= *)'[^']*'/\1''/" "$GEMINI_OAUTH"
+  sed -i -E "s/(GEMINI_DEFAULT_CLIENT_ID *= *)'[^']*'/\1'/" "$GEMINI_OAUTH"
+  sed -i -E "s/(GEMINI_DEFAULT_CLIENT_SECRET *= *)'[^']*'/\1'/" "$GEMINI_OAUTH"
   # 上游也可能把值折到下一行（形如 `= \n  'xxx'`），一并处理。
   sed -i -E "/^export const GEMINI_DEFAULT_CLIENT_(ID|SECRET) =$/{n;s/^  '[^']*'$/  ''/;}" "$GEMINI_OAUTH"
   if grep -qE "GEMINI_DEFAULT_CLIENT_(ID|SECRET) *= *$" "$GEMINI_OAUTH" \

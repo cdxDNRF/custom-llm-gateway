@@ -36,9 +36,15 @@ import {
   HTTP_HEADER_DOMAIN,
   HTTP_HEADER_PRODUCT,
   HTTP_HEADER_PRODUCT_CODE,
+  buddyModelBadge,
+  buddyPromotionCandidateRows,
   credentialExpiresAtMs,
   formatCreditsRate,
+  nextBuddyPromotionEdgeMs,
 } from './buddy.js'
+// ⚠️ 悬停候选行的类型与展示层**共用一份**（`promotion-tooltip.ts` 零 DOM、零网络）,
+//    服务端一套、客户端一套必然漂移。
+import type { PromotionCandidateRow } from './promotion-tooltip.js'
 import type { BuddyCredential, BuddyRemoteModel } from './buddy.js'
 import { CODEBUDDY, resolveUserAgent, type BuddyFallbackModel, type BuddyProduct } from './product.js'
 import { normalizeHarnessMessages } from './message-shape.js'
@@ -59,6 +65,7 @@ import { rewriteTencentContentFingerprints } from './openai-gateway/tencent-fing
 // ⚠️ `detail` 那条腿**只留一份实现**（`openai-compat.ts`）：本仓库 6 份同义的
 // `errorDetail` 各写一条判据必然漂移（IKLBSH A1）。
 import { detailFieldText, TOOL_RESULT_IMAGE_TEXT } from './openai-compat.js'
+import { readCacheTokenCount } from './cache-token-count.js'
 // ⚠️ 原生搜索的错误码与错误类型从**契约文件**取（`native-search-contract.ts`）：
 //    取数虽已下沉到本适配器，但「同一种失败在任何渠道报同一个码」这条不能破 ——
 //    否则排查时会把「无账号」误判成「上游故障」。
@@ -2126,6 +2133,25 @@ export class BuddyAdapter extends LlmAdapter {
   }
 
   /**
+   * 下一个会**改变徽标**的时刻（epoch 毫秒）；没有排定边界时 undefined。
+   *
+   * 供接线层的「徽标保鲜」定时器排程（见 src/promotion-edge-broadcast.ts）。
+   *
+   * ⚠️ **同步**且**不打网络**：只读已落地的远端目录。编译期兜底表**没有**活动
+   * 字段（活动是运行时事实），因此离线路径返回 undefined —— 那意味着「没有
+   * 已知的窗口边界」，而不是「一切都好」。
+   */
+  nextPromotionEdgeAt(nowMs?: number): number | undefined {
+    // ⚠️ 时钟源必须与 `toCatalogEntry` 同源：那边用的是
+    // `this.options.now?.() ?? Date.now()`（见本文件 `:2597` 的 `buddyModelBadge(...)`）。
+    // 原先这里写默认参数 `Date.now()` ⇒ **假时钟单测里两处不同源**：徽标按注入时钟算、
+    // 边界按真时钟算，测试要么测不到边界、要么 flaky。
+    // Qoder 侧 `nextPromotionEdgeAt` 用的是 `this.nowImpl()`，本来是**一致**的。
+    const at = nowMs ?? this.options.now?.() ?? Date.now()
+    return nextBuddyPromotionEdgeMs(this.remoteModels ?? [], at)
+  }
+
+  /**
    * 描述本适配器拥有的 provider 路由。
    *
    * DSH 会强制校验 `info.id === provider` 且 `info.name` 为非空字符串；
@@ -2223,6 +2249,21 @@ export class BuddyAdapter extends LlmAdapter {
       // 拿不到判定时退回「完整」（= 旧行为），避免把「判不出」当成残缺
       // 而让 provider 反复重拉。
       this.remoteComplete = this.options.catalogComplete?.() ?? true
+      /**
+       * ★ **落盘（SWR 的写盘那一半）** —— 2026-11-20，用户要求「重启后无感加载」。
+       *
+       * ⚠️⚠️ **必须判 `remoteComplete`**：残缺目录落盘会被固化成「上次的好缓存」，
+       * 下次启动读到它 ⇒ 缺失的模型**永久消失**（只能删缓存文件才能恢复）。
+       * 这与 `RemoteCatalogGate` 只按 `complete` 清冷却是同一条语义。
+       *
+       * ⚠️ 写在**赋值之后**：`rememberForDisk` 要把刚落地的目录写到磁盘，
+       * 早于赋值会写到上一版。
+       *
+       * ⚠️ 可选成员（`?.`）：单测替身没有它时零行为变化。
+       */
+      if (this.remoteComplete) {
+        this.catalog.rememberForDisk?.(this.catalogEntries(reconciled))
+      }
       return { got: true, complete: this.remoteComplete }
     })
   }
@@ -2375,6 +2416,12 @@ export class BuddyAdapter extends LlmAdapter {
         ...remote?.discountedCreditsRate !== undefined
           ? { discountedCreditsRate: remote.discountedCreditsRate }
           : {},
+        // ★ 活动候选（issue #101）：**本函数是白名单式重建**，不显式搬运就会
+        // 静默丢弃 ⇒ 徽标整条失效而**零报错**（本文件上方那条注释讲的正是这件事：
+        // 「新增远端字段时必须同步加一行，否则 listModels 看不到它」）。
+        // ⚠️ 兜底表**没有** promos：它是编译期快照，活动是运行时事实（红线：
+        // 静态表必然腐坏）。远端缺席 ⇒ 该条不写徽标，而不是猜一枚。
+        ...remote?.promos !== undefined ? { promos: remote.promos } : {},
       }
     })
     // ⚠️ 追加「被 agent 引用但不在兜底表」的模型（见本方法注释的例外说明）。
@@ -2548,6 +2595,23 @@ export class BuddyAdapter extends LlmAdapter {
   }
 
   /**
+   * ★ 本家目录里的**未决**活动候选（方案 A：选择器悬停的数据来源）。
+   *
+   * ⚠️ 读的是 `remoteModels`，**不是** `listAllModels()` 那份骨架目录：骨架条目
+   * 只带**挑定的徽标**（`badge`），候选表在装配后就丢了；而悬停要的是「按此刻
+   * 重算」的原料。同一份 `promos` 也是 `nextBuddyPromotionEdgeMs` 的输入 ——
+   * 两条腿读同一个数组，不另开取数点。
+   *
+   * ⚠️ 兜底表没有 promos（编译期快照，红线「静态表必然腐坏」）⇒ 离线路径返回**空**,
+   * 与「上游没有活动」同形；客户端因此回落到宿主自己的徽标数据面。
+   *
+   * ⚠️ **同步、零网络**：`remoteModels` 是已落缓存的那份。
+   */
+  promotionCandidates(): readonly PromotionCandidateRow[] {
+    return buddyPromotionCandidateRows(this.remoteModels ?? [])
+  }
+
+  /**
    * 把本家条目转成共享骨架的中间结构。
    *
    * ⚠️ **`all` 是「用于同名消歧的集合」，必须传未过滤的全量集合** ——
@@ -2568,6 +2632,12 @@ export class BuddyAdapter extends LlmAdapter {
    * 「全都没查到」，后者返回 `undefined` ⇒ 这里**省略该字段**交给宿主判断。
    */
   private toCatalogEntry(model: BuddyRemoteModel, all: readonly BuddyRemoteModel[]): CatalogEntry {
+    // ★ 徽标在**装配时刻**求值（issue #101）：目录条目里的 promos 是**未决**候选表，
+    // 挑哪一枚由「此刻」决定。⚠️ 时钟必须**只读一次**并存进局部量 ——
+    // 「有没有」与「是哪一枚」各读一次的话，跨过窗口边界那一分钟会得到
+    // 前者 undefined、后者一枚徽标，写进对象字面量就是一个 badge: undefined 键
+    // （三态被破坏，宿主那条路的白名单更严）。
+    const badge = buddyModelBadge(model.promos, this.options.now?.() ?? Date.now())
     const contextWindow = this.remoteContextWindows.get(model.id)
       ?? this.productFallbackContextWindows.get(model.id)
       ?? CONTEXT_WINDOWS.get(model.id)
@@ -2591,6 +2661,9 @@ export class BuddyAdapter extends LlmAdapter {
       ...modalities !== undefined ? { inputModalities: modalities } : {},
       ...contextWindow !== undefined ? { contextWindow } : {},
       ...maxOutputTokens !== undefined ? { maxTokens: maxOutputTokens } : {},
+      // ⚠️ 兜底表**没有** promos ⇒ 离线路径不写徽标（与「上游没有活动」同形，如实；
+      // 红线「静态表必然腐坏」，不许在这里编一枚）。
+      ...badge === undefined ? {} : { badge },
       ...efforts.length > 0
         ? {
             reasoning: {
@@ -2843,7 +2916,27 @@ export class BuddyAdapter extends LlmAdapter {
       function: {
         name: tool.name,
         description: tool.description,
-        parameters: tool.parameters,
+        /**
+         * ★★★ **发上游之前必须 sanitize**（issue #138，2026-11-23）。
+         *
+         * 腾讯系（`copilot.tencent.com` / `www.workbuddy.ai`）对 `parameters` 做**严格
+         * JSON Schema 校验**，任一条不合规就把**整个请求** 400 `11129
+         * invalid function call parameters` —— 而且错误里**不带工具名**，
+         * 用户看到的是「换个模型就好了」（宽松模型不校验）这种假象。
+         *
+         * 四类实测形态（issue 作者真机 A/B，同一凭据/模型/SSE 重放）：
+         * 1. 根级 `{type:'object'}` 缺 `properties`（`analyzeImage` 曾踩过）；
+         * 2. 嵌套层残缺：`{}` / 裸 `{description}`（`codegraph` 踩过）；
+         * 3. 根级 `$schema` / `$id`（OpenAI function calling 子集不含这些）；
+         * 4. **`pattern` 含 `\0` 转义**（`apple-mail` 的 `^[^\r\n\0]*$`，就是本次真凶）。
+         *
+         * ⚠️ `\0` 不是合法的正则空字符转义写法，腾讯校验器**直接拒收**；
+         *    而 `\^@`（caret notation，语义完全相同）**通过** ⇒ 改写而不是删字段。
+         *
+         * ⚠️ **必须递归**：违规可能藏在 `properties.*`、`items`、`anyOf`/`oneOf`/`allOf`
+         *    任意一层；只查根级等于没修（历史三次都踩在不同层）。
+         */
+        parameters: sanitizeToolSchema(tool.parameters),
       },
     }))
 
@@ -4281,9 +4374,8 @@ export class BuddyAdapter extends LlmAdapter {
             // 后端在六处回传缓存信息，其中 cached_tokens 同时出现在
             // prompt_tokens_details 与 completion_tokens_details 里，但后者
             // **恒为 0**（实测）——只认 prompt_tokens_details，误取会永远读到 0。
-            const cachedTokens = data.usage.prompt_tokens_details?.cached_tokens
-              ?? data.usage.prompt_cache_hit_tokens
-              ?? 0
+            const cachedTokens = readCacheTokenCount(data.usage.prompt_tokens_details?.cached_tokens)
+              ?? readCacheTokenCount(data.usage.prompt_cache_hit_tokens)
             const cacheWriteTokens = data.usage.prompt_tokens_details?.cache_write_tokens
             const reasoningTokens = data.usage.completion_tokens_details?.reasoning_tokens
             yield {
@@ -4291,9 +4383,9 @@ export class BuddyAdapter extends LlmAdapter {
               usage: {
                 // 与 codearts 一致：inputTokens 只计**未命中缓存**的部分，
                 // 命中部分单列 cacheReadTokens，否则缓存命中率显示会偏大。
-                inputTokens: cachedTokens > 0 ? promptTokens - cachedTokens : promptTokens,
+                inputTokens: promptTokens - (cachedTokens ?? 0),
                 outputTokens: data.usage.completion_tokens ?? 0,
-                ...cachedTokens > 0 ? { cacheReadTokens: cachedTokens } : {},
+                ...cachedTokens !== undefined ? { cacheReadTokens: cachedTokens } : {},
                 ...cacheWriteTokens !== undefined && cacheWriteTokens > 0 ? { cacheWriteTokens } : {},
                 ...reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {},
               },
@@ -4908,4 +5000,162 @@ async function readBuddyErrorDetail(response: Response): Promise<string> {
   } catch {
     return ''
   }
+}
+
+/**
+ * ★★★ **腾讯系 `parameters` 的递归 sanitize**（issue #138，2026-11-23）。
+ *
+ * ## 为什么需要它
+ *
+ * `copilot.tencent.com` / `www.workbuddy.ai` 对工具 `parameters` 做**严格 JSON Schema
+ * 校验**：工具表里**任意一个**工具不合规，**整个请求**就 400 `11129`，
+ * 而且响应里**不带工具名** ⇒ 只能靠二分法排查（成本极高）。
+ * 更糟的是校验严格度**随模型变化**（`hy4flash-free` 不校验、`deepseek-v4.1-flash` 严格）
+ * ⇒ 用户会得到「换个模型就好」的假象。
+ *
+ * ## 修的四类（都是真机实测过的形态）
+ *
+ * 1. **根级 / 嵌套 `{type:'object'}` 缺 `properties`** → 补 `{}`；
+ * 2. **裸对象**（无 `type` 也无组合键）→ 补 `type:'object', properties:{}`；
+ * 3. **根级 `$schema` / `$id`** → 剥掉（只是 draft 声明，无语义损失）；
+ * 4. **`pattern` 含 `\0`** → 改写成 `\^@`（语义不变，腾讯接受）。
+ *
+ * ## 判据要点
+ *
+ * - **只加不改**：能补的补（`properties` / `items`），**不删**有语义的字段；
+ * - **不碰无关字段**（`description` / `enum` / `$ref` / `const` / `prefixItems` 一律原样）；
+ * - **结构共享友好**：没变就返回**原对象**（`===` 可判），避免整棵 schema 深拷贝；
+ * - `\0` 判断用**字符串里真有那两个字符**（反斜杠 + `0`），不是 `\u0000`。
+ */
+export function sanitizeToolSchema<T>(node: T, isRoot = true): T {
+  if (node === null || typeof node !== 'object' || Array.isArray(node)) return node
+  const src = node as unknown as Record<string, unknown>
+  let out: Record<string, unknown> = src
+
+  /**
+   * ③ 根级 draft 声明 → 剥掉。
+   *
+   * ⚠️⚠️ **只在根级剥，且 `$id` 要格外小心**（2026-11-23 对抗审计 P1④）：
+   * `$id` 会**改变相对 `$ref` 的解析基准**，嵌套层剥掉它会让 `$ref` 指向别处
+   * ⇒ 那是**改语义**，比不修更糟。根级剥是安全的（parameters 子集不含它，
+   * 且根级 `$ref` 本来就该是绝对/内部引用）。
+   */
+  if (isRoot && ('$schema' in out || '$id' in out)) {
+    out = { ...out }
+    delete out.$schema
+    delete out.$id
+  }
+
+  /**
+   * ② 裸 schema → 补 `type:'object'`。
+   *
+   * ⚠️⚠️ **不能只要有「对象形状」就补**（2026-11-23 对抗审计 P1④）：
+   * 实测误伤 `{ minimum: 0 }` / `{ format: 'email' }` / `{ not: {...} }` /
+   * `{ items: {...} }` —— 它们带**校验关键字**但没写 `type`（JSON Schema 里
+   * 合法：`minimum` 只对数字生效，`format` 只对字符串生效）。
+   * 强加 `type:'object'` 会让上游按 **object** 校验 ⇒ **合法参数被拒**。
+   *
+   * ⇒ 判据收紧成「**没有任何约束关键字**」（纯描述性的 schema 才补）。
+   */
+  const CONSTRAINT_KEYS = [
+    'type', 'enum', 'anyOf', 'oneOf', 'allOf', '$ref', 'const', 'prefixItems',
+    // 数值
+    'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf',
+    // 字符串
+    'minLength', 'maxLength', 'pattern', 'format',
+    // 数组
+    'items', 'minItems', 'maxItems', 'uniqueItems', 'contains', 'minContains', 'maxContains',
+    // 对象
+    'properties', 'additionalProperties', 'patternProperties', 'required',
+    'minProperties', 'maxProperties', 'dependentRequired', 'dependentSchemas', 'propertyNames',
+    // 组合 / 逻辑
+    'not', 'if', 'then', 'else',
+    // 引用容器
+    '$defs', 'definitions',
+  ]
+  const hasConstraint = CONSTRAINT_KEYS.some((key) => key in out)
+
+  if (out.type === undefined && !hasConstraint) {
+    out = { ...out, type: 'object', properties: {} }
+  }
+
+  // ① `type:'object'` 缺 `properties` → 补空对象（腾讯校验器要求键存在）。
+  //
+  // ⚠️ `type` 可能是**数组**（`['object','null']`，2026-11-23 审计 P1④）——
+  //    那种形态下 `out.type === 'object'` 判据走不到 ⇒ 显式处理。
+  const typeList = Array.isArray(out.type) ? out.type : [out.type]
+  if (typeList.includes('object') && !('properties' in out)) {
+    out = { ...out, properties: {} }
+  }
+
+  // ④ `type` 含 'array' 且缺 `items`/`prefixItems` → 补 `items`。
+  //    `prefixItems` 存在时**不得**补（两者互斥，见上）。
+  if (typeList.includes('array') && !('items' in out) && !('prefixItems' in out)) {
+    out = { ...out, items: { type: 'object', properties: {} } }
+  }
+
+  // ⑤ `pattern` 里的 `\0`（真凶）→ `\x00`（语义等价，见下方长注释）。
+  if (typeof out.pattern === 'string' && out.pattern.includes('\\0')) {
+    out = { ...out, pattern: out.pattern.replace(/\\0(?![0-9])/g, '\\x00') }
+  }
+
+  /**
+   * ⑥⑦⑧ **递归所有能装子 schema 的位置**（2026-11-23 对抗审计 P1②：原实现只递归
+   * `properties`/`items`/`anyOf`/`oneOf`/`allOf` 共 5 处，**12 处能被打穿**）。
+   *
+   * 实测打穿形态：`$defs` / `definitions` / `additionalProperties` /
+   * `patternProperties` / `not` / `if` / `then` / `else` / `dependentSchemas` /
+   * `contains` / `propertyNames` / 数组形态 `items` / `prefixItems` / `unevaluated*`。
+   *
+   * ⚠️ **最现实的形态**：zod 生成的 schema 常是「根级 `$ref` + `$defs`」——
+   *    原实现会剥掉 `$schema` 却**完全不碰 `$defs`** ⇒ `\0` 原样发给上游 ⇒ 仍旧 400。
+   */
+  const recurse = (value: unknown): unknown => sanitizeToolSchema(value, false)
+
+  /** 单值容器：值是 schema。 */
+  for (const key of [
+    'additionalProperties', 'additionalItems', 'not', 'if', 'then', 'else',
+    'contains', 'propertyNames', 'unevaluatedProperties', 'unevaluatedItems',
+  ] as const) {
+    const child = out[key]
+    if (child !== null && typeof child === 'object' && !Array.isArray(child)) {
+      const next = recurse(child)
+      if (next !== child) out = { ...out, [key]: next }
+    }
+  }
+
+  /** 字典容器：值是 `{ name: schema }`。 */
+  for (const key of ['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas'] as const) {
+    const bag = out[key]
+    if (bag === null || typeof bag !== 'object' || Array.isArray(bag)) continue
+    let changed = false
+    const next: Record<string, unknown> = {}
+    for (const [name, value] of Object.entries(bag as Record<string, unknown>)) {
+      const child = recurse(value)
+      if (child !== value) changed = true
+      next[name] = child
+    }
+    if (changed) out = { ...out, [key]: next }
+  }
+
+  /** 数组容器：值是 schema 数组。 */
+  for (const key of ['anyOf', 'oneOf', 'allOf', 'prefixItems', 'items'] as const) {
+    const list = out[key]
+    if (!Array.isArray(list)) continue
+    let changed = false
+    const next = list.map((item) => {
+      const child = recurse(item)
+      if (child !== item) changed = true
+      return child
+    })
+    if (changed) out = { ...out, [key]: next }
+  }
+
+  /** 单 schema 容器（`items` 的非数组形态）。 */
+  if ('items' in out && out.items !== null && typeof out.items === 'object' && !Array.isArray(out.items)) {
+    const child = recurse(out.items)
+    if (child !== out.items) out = { ...out, items: child }
+  }
+
+  return out as unknown as T
 }

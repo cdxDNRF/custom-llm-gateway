@@ -68,7 +68,7 @@ import {
   fetchMinimaxCreditBalanceDetailed,
   fetchMinimaxSigninStatus,
 } from './minimax-credits.js'
-import { fetchRaccoonCreditBalance } from './raccoon-credits.js'
+import { claimRaccoonDailyCheckin, fetchRaccoonCreditBalance } from './raccoon-credits.js'
 // ⚠️ **本 fork 独有**（魔搭，2026-10-17）：魔粒余额原语。
 import { claimModelscopeDaily } from './modelscope-checkin.js'
 import { fetchModelscopeBalanceDetailed } from './modelscope-credits.js'
@@ -89,6 +89,11 @@ import { MAGICREW, MAGICREW_INTL } from './magicrew-product.js'
 import { claimCodelyDailyCheckIn, fetchCodelyBalanceDetailed } from './codely-credits.js'
 import type { CodelyCredential } from './codely-auth.js'
 import { fetchAccioBalanceDetailed } from './accio-credits.js'
+// ⚠️ AgnesCode（2026-11-19）：订阅积分池（两个标量桶，无逐笔日期）。
+import { fetchAgnescodeBalanceDetailed } from './agnescode-credits.js'
+import { AGNESCODE, AGNESCODE_INTL } from './agnescode-product.js'
+import { fetchTodayBalanceDetailed } from './today-credits.js'
+import { TODAY, TODAY_INTL } from './today-product.js'
 import { fetchAstudioBalanceDetailed, claimDaily } from './astudio-credits.js'
 // ⚠️ **本 fork 独有**（豆包，2026-10-29）：签到/余额原语（端点待实测，如实 inactive）。
 import { claimDoubaoDailyCheckin, fetchDoubaoBalanceDetailed } from './doubao-credits.js'
@@ -97,6 +102,7 @@ import { fetchAutoclawBalanceDetailed, claimAutoclawDailyQuota } from './autocla
 import { AUTOCLAW_INTL } from './autoclaw-product.js'
 import { fetchTraeCreditBalance, claimTraeDailyCheckin, fetchTraeCheckinStatus } from './trae-credits.js'
 import { collectBuddyGrowth } from './buddy-growth.js'
+import { keepWorkBuddyIntlActivity } from './workbuddy-intl-activity.js'
 import { fetchZcodeBalance, type ZcodeBalanceResult } from './zcode-upstream.js'
 import {
   claimDailyCheckin,
@@ -156,6 +162,13 @@ export interface ProviderCreditsDeps {
   /** Raccoon auth 实例（省略时回退到自由函数 + 全局 fetch）。 */
   readonly raccoon?: {
     fetchCreditBalance(credential: RaccoonCredential): Promise<CreditBalance | null>
+    /**
+     * 每日签到（办公端结算）。
+     *
+     * ⚠️ 与余额同一条口径：走实例方法才能保住注入的 `fetchImpl`
+     * （测试替身 / 代理）。省略时回退到自由函数。
+     */
+    claimDailyCheckin(credential: RaccoonCredential): Promise<ClaimOutcome>
   }
   /** ZCode auth 实例（省略时回退到自由函数 + 全局 fetch）。 */
   readonly zcode?: { fetchBalanceFor(credential: ZcodeCredential): Promise<ZcodeBalanceResult | undefined> }
@@ -227,7 +240,7 @@ export interface ProviderCreditsDeps {
  * 「没有额度」而不是「查不到」），故给一个具名占位包，让 UI 至少能显示
  * 「0 / 0」并带上 `result.planName`。
  */
-export function buildZcodeBalance(result: ZcodeBalanceResult): CreditBalance {
+export function buildZcodeBalance(result: ZcodeBalanceResult): CreditBalance | null {
   const packages: CreditPackage[] = result.buckets.map((bucket) => {
     const remaining = bucket.availableUnits ?? bucket.remainingUnits ?? 0
     const total = bucket.totalUnits ?? 0
@@ -249,21 +262,6 @@ export function buildZcodeBalance(result: ZcodeBalanceResult): CreditBalance {
         : (result.expiresAt !== undefined ? new Date(result.expiresAt * 1000).toISOString() : ''),
     }
   })
-  if (packages.length === 0) {
-    packages.push({
-      name: result.planName ?? 'ZCode 免费额度',
-      unit: 'token',
-      remaining: result.remaining,
-      total: result.total,
-      used: Math.max(0, result.total - result.remaining),
-      active: true,
-      cycleStartTime: '',
-      cycleEndTime: '',
-      expiredTime: result.expiresAt !== undefined
-        ? new Date(result.expiresAt * 1000).toISOString()
-        : '',
-    })
-  }
   /**
    * ★★ 「**已领、但还没到生效时刻**」的计划 —— 单独成一个包（2026-10-23 实测）。
    *
@@ -303,6 +301,35 @@ export function buildZcodeBalance(result: ZcodeBalanceResult): CreditBalance {
         : '',
     })
   }
+  /**
+   * ⚠️⚠️ **「上游一个桶都没下发」必须当「查不到」，不能当「额度为 0」**（2026-11-28，Gitee IKYNB9）。
+   *
+   * ## 报障现场
+   *
+   * 用户两个「鸡蛋号」（免费号），**一个本机领取的显示正常、另一个在别的机器领的显示 0**，
+   * 而**两个号在 ZCode 官方客户端里都能正常显示额度并可用**
+   * ⇒ 上游**有**数据，是本插件的口径读不到 ⇒ **不能判成 0**。
+   *
+   * ## 原实现错在哪
+   *
+   * 原来 `packages.length === 0` 时会**造一个 0/0 的包**：
+   *
+   * ```
+   * packages.push({ name: 'ZCode 免费额度', remaining: 0, total: 0, active: true, … })
+   * ```
+   *
+   * ⇒ 用户在界面上看到「ZCode 免费额度 0 / 0」，与「真的用光了」**完全同形**。
+   * 这违反本仓红线「**查不到不得判死**」（同族：zcode 的「证据不足不得判死」
+   * 「查不到不得判死」、baizhi 的「值必须写实」）。
+   *
+   * ## 为什么不能简单当成「已用光」
+   *
+   * 真·用完的形态是 **桶还在、`remaining_units` 为 0**；而这里是 **`balances: []`（零个桶）**
+   * —— 上游根本没下发任何额度信息。两种形态必须分开。
+   *
+   * ⚠️ 若既有桶又有待生效计划（`packages.length > 0`），照常返回 —— 那条路径不变。
+   */
+  if (packages.length === 0) return null
   return {
     // 仍是**全桶汇总**，与 `packages` 逐项之和一致（`fetchZcodeBalance` 就是这么累加的）。
     total: result.remaining,
@@ -663,16 +690,32 @@ export function createProviderCredits(
         return balance === null ? fail('积分查询失败（凭据失效或响应异常）') : ok(balance)
       },
       /**
-       * ⚠️ **raccoon 没有签到端点**：每日 300 积分由服务端按日自动发放
-       *（账单里的 `daily_grant`，实测注册后 1 分钟即到账）⇒ **刻意不提供 `claim`**。
-       * 客户端按能力矩阵（`raccoon: { balance: true, onboardingTasks: true }`，
-       * **无** `dailyCheckin`）根本不会渲染「一键领取积分」按钮。
+       * 每日签到 = **办公端 `setting_info` 结算触发器** + 余额差核对。
        *
-       * ⚠️ 文案**逐字保留**，含那句可操作指引「登录奖励请在『新手任务』中领取」
-       * —— 用户看完才知道下一步该点哪里（压成泛化模板会丢掉它）。
+       * ## ⚠️⚠️ 旧注释「raccoon 没有签到端点」已作废（2026-11-15 真实账号复验）
+       *
+       * 原依据「`/points/v1|v2` 下 `sign_in` / `check_in` / `daily` 全 404」
+       * **仍然成立**，但结论下早了 —— 每日积分的触发器在**办公端**：
+       * `GET /api/web/office/v3/setting_info` 带桌面端身份头访问一次，服务端就
+       * **按天幂等**结算当日每日积分。实测（2026-11-16 00:14 UTC+8，3 个真实
+       * 账号）三个账号的 `available_points` 各 **+300**，响应带
+       * `point_grant_popups: [{source:'daily', points:300}]`；紧接着再调一次
+       * ⇒ `popups: []` + 余额不变。
+       *
+       * ⚠️ 走实例方法（`deps.raccoon.claimDailyCheckin`）以保留注入的
+       * `fetchImpl`；未传实例时回退到自由函数，与余额查询同一条口径。
+       * ⚠️ 必须 `precheckStatus: false`：本渠道**没有**与 `CheckinStatus` 同构的
+       * 状态端点（签到状态判据在余额差 / 账单里），而骨架默认值 `true` 会拿
+       * **buddy 式**的 `fetchCheckinStatus` 去打 Raccoon 端点 —— 一次**必然失败的
+       * 真实上游请求**（与 loomy 同型）。幂等由服务端按天保证，不需要外部预检。
        */
-      claimUnavailableReason: 'Raccoon Work 不支持每日签到（每日积分由服务端自动发放；'
-        + '登录奖励请在「新手任务」中领取）',
+      claim: async (credential) => {
+        const viaInstance = deps.raccoon?.claimDailyCheckin
+        return typeof viaInstance === 'function'
+          ? await viaInstance.call(deps.raccoon, credential as RaccoonCredential)
+          : await claimRaccoonDailyCheckin(RACCOON, credential as RaccoonCredential)
+      },
+      precheckStatus: false,
     },
 
     /**
@@ -757,16 +800,17 @@ export function createProviderCredits(
     },
 
     /**
-     * 豆包（Doubao，字节跳动）：**签到端点已真机实测**（2026-11-03），余额无概念。
+     * 豆包：余额与签到**双双真机接上**（签到 2026-11-03、余额 2026-11-26），整条腿零浏览器。
      *
-     * ⚠️ 用 `fetchBalanceDetailed` + 显式 `claim` 两个原语（`doubao-credits.ts`）：
-     *    前者**无条件**回 `{ balance: null, error: '豆包无积分余额概念…' }` ——
-     *    这是如实的「没有这个概念」，不是「还没实测」。**正常路径不会调用到它**：
-     *    `credits.balances` 端点在查表分派**之前**就把豆包短路成
-     *    `{ accounts: [] }`（`src/jet-hub-rpc.ts`），故统计带永远拿到空列表、
-     *    不会因为没有余额而把 `creditsPartial` 误置位。保留它只为让本表形状
-     *    统一（`credits.claimAll` 与 `credits.balances` 共用这张表），且万一有
-     *    调用方绕过端点时仍能拿到可读原因而不是抛出。
+     * ⚠️ 余额走 `fetchDoubaoBalanceDetailed`：额度面板同款接口
+     *    `POST /alice/commerce/sale/subscription/overview/`（body `{"product_line":"membership"}`，
+     *    **零浏览器、零签名**），映射成 `total`（面板「可用额度」）+ 逐分类（套餐 / 赠送，
+     *    金额是带千分位的字符串）。失败时回 `{ balance: null, error }` 并让统计带亮 warn
+     *    色 —— 那是有意的真警报。
+     *
+     *    ⚠️⚠️ 两条历史结论都已作废：2026-11-13「豆包无余额概念」只是没找到端点；
+     *    2026-11-26 白天「commerce 网关校验 `a_bogus` ⇒ 一律 404」是误判 ——
+     *    404 的唯一原因是把 **POST 写成了 GET**（`a_bogus` 删掉照样 200）。
      * ⚠️ 签到侧是**实测**的（`POST DOUBAO_CHECKIN_PATH` 回
      *    `checked_in:true, reward_amount:200, continuous_days:2, idempotent:true`，
      *    2026-11-03 真机 + `docs/agent-notes/providers-doubao.md`）。
@@ -784,7 +828,7 @@ export function createProviderCredits(
       //    `landing/get` 虽存在，但**已签账号也回空活动**（签完当天就没有可领对象
       //    了，2026-11-03 实测）⇒ 据它短路会把「今天已签」误报成「没有活动」
       //    （`src/doubao-signin.ts:214-217` 逐字记着这条）。预检拿不到确定性结论，
-      //    只会白发一次带 `a_bogus` 签名的请求（那要现场起一棵浏览器进程树）。
+      //    只会白发一次带 `a_bogus` 签名的请求（签名走 vm 沙箱，不开任何浏览器）。
       //    与 codely / loomy 同因。
       precheckStatus: false,
     },
@@ -833,7 +877,13 @@ export function createProviderCredits(
         if (result.enterprise === true) {
           return fail('企业版账号不下发额度数字，请在 ZCode 内查看')
         }
-        return ok(buildZcodeBalance(result))
+        const built = buildZcodeBalance(result)
+        // ⚠️ `null` = 上游既没下发额度桶、也没有待生效计划 ⇒ 如实说「查不到」，
+        //    绝不显示成 0（见 `buildZcodeBalance` 尾部注释）。
+        if (built === null) {
+          return fail('上游未下发任何额度信息（既无可用额度桶，也无待生效计划）—— 这不等于额度为 0，请在 ZCode 客户端核对')
+        }
+        return ok(built)
       },
     },
 
@@ -1038,23 +1088,48 @@ export function createProviderCredits(
         ),
     },
 
+    /**
+     * WorkBuddy 国际版：**有**签到（2026-11-15 更正）。
+     *
+     * ## 为什么此前写的是「没有签到接口」
+     *
+     * 那条结论来自**只搜 CLI 内核字面量**：内核里确实只有 `get-dosage-notify`
+     * （用量通知）。但签到端点是 **IDE 前端 / 网页前端**直接调的，不在内核里，
+     * 静态搜索必然搜不到 —— 这正是 `credits.ts` 对余额端点记过的同一个坑。
+     * 社区实现（L0NE-6/WorkBuddy-Daily 的 `workbuddy_intl_daily.py`）用真实凭据
+     * 跑通了国际版全链路，端点与国内版**逐字同形**，只有 baseURL 随
+     * `product.endpoint` 切到 `www.workbuddy.ai`。实证与迁移说明见
+     * `docs/agent-notes/providers-workbuddy-intl-checkin.md`。
+     *
+     * ## 国际版与国内版的两处差异（`claim` 之外的部分）
+     *
+     * 1. 国际版的每日奖励**挂在活动上**：活动没开时 `/daily-checkin` 回 `41000`
+     *    （活动未开始或已结束），属正常状态而非失败（`credits.ts` 已归入
+     *    `inactive`）；
+     * 2. 活动没开时积分改由**活跃**异步发放 ⇒ `afterClaimNote` 补一发活跃上报
+     *    （见 `workbuddy-intl-activity.ts`）。这一发对「已签到」的账号同样要跑。
+     *
+     * ⚠️ 精确说法（PR #87 审计 P1-1）：**接线层对四种 `outcome.kind` 都会调用**
+     * `afterClaimNote`（它拿不到种类闸门），真正的闸门在实现内部首行 ——
+     * `keepWorkBuddyIntlActivity` 只对 `claimed` / `already-claimed` 发请求，
+     * `inactive` / `failed` 回 `undefined` 且**零上游请求**。
+     * 悬空不动的话，「领取失败却建了会话」这条副作用链没有任何守卫钉住。
+     */
     workbuddy: {
       fetchBalance: (credential) =>
         fetchCreditBalance(credential as BuddyCredential, WORKBUDDY),
-      // ⚠️ 国际版**没有签到接口**，但**状态端点**与余额一样存在（两个产品通用），
-      // 故这里注册 fetchStatus。真正禁止的是 `claimAll`（那由能力表与
-      // `credits.claimAll` 的显式守卫成对拦住）。
+      // 状态端点两个产品通用，与余额一样只有 baseURL 之差。
       fetchStatus: (credential) =>
         fetchCheckinStatus(credential as BuddyCredential, WORKBUDDY),
-      /**
-       * ⚠️ **这条守卫是载荷性的，必须有**：没有它时 `workbuddy` 会落到
-       * `credits.claimAll` 的通用分支，用**国际版**凭据去发**国内版**的签到
-       * 请求 —— 必然失败，而且是一次**真实的上游请求**。而「每日首次启动自动
-       * 签到」（`src/auto-checkin.ts`）正是靠「调 `claimAll`、按返回的信封判
-       * 跳过」来决定遍历范围的，它**不维护第二份能力名单** ⇒ 这里漏一个守卫，
-       * 它就会真去发一轮必然失败的请求。
-       */
-      claimUnavailableReason: 'WorkBuddy 国际版不支持每日签到（其后端没有签到接口）',
+      claim: (credential) =>
+        claimDailyCheckin(credential as BuddyCredential, WORKBUDDY),
+      // ⚠️ **必须**把 `outcome` 传下去并据此短路（PR #87 对抗审计 P1-1/P1-2）：
+      //    - `claimed` / `already-claimed` ⇒ 本次确实「今天已有痕迹」，才发活跃；
+      //    - `inactive`（41000 活动未开）/ `failed` ⇒ **不发**。
+      //      `inactive` 不计 `coversToday`（`auto-checkin.ts`），会自动重试；
+      //      若无条件发，中招日两个时段各发一次 ⇒ 用户账号里 **2 个 `Hi` 会话/天**。
+      afterClaimNote: (credential, _entry, _call, outcome) =>
+        keepWorkBuddyIntlActivity(credential as BuddyCredential, WORKBUDDY, outcome),
     },
 
     /**
@@ -1286,6 +1361,32 @@ export function createProviderCredits(
           { warn: call.warn },
         ),
       precheckStatus: false,
+    },
+    /**
+     * AgnesCode 国内站（2026-11-19，本 fork 独有）。
+     *
+     * ⚠️ 两站**必须是两条 entry**（与 monkeycode / minimax 同纪律）：
+     *    `createProviderCredits` 是**按 provider id 显式登记**的表，
+     *    只写一条会让另一站的积分行恒「无余额实现」（面板显示查询失败）。
+     *    实现完全共用，只在 `product` 上分叉。
+     *
+     * ⚠️ 没有 `claim`：本家**没有**签到接口（未取证到，不凭空接一个）。
+     */
+    agnescode: {
+      fetchBalanceDetailed: async (credential) =>
+        fetchAgnescodeBalanceDetailed(AGNESCODE, credential),
+    },
+    agnescodeintl: {
+      fetchBalanceDetailed: async (credential) =>
+        fetchAgnescodeBalanceDetailed(AGNESCODE_INTL, credential),
+    },
+    today: {
+      fetchBalanceDetailed: async (credential) =>
+        fetchTodayBalanceDetailed(TODAY, credential),
+    },
+    todayintl: {
+      fetchBalanceDetailed: async (credential) =>
+        fetchTodayBalanceDetailed(TODAY_INTL, credential),
     },
   }
 }

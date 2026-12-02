@@ -101,6 +101,20 @@
  * 不需要签名。但它是**该账号在本地 IDE 里打开过**才有的产物：纯插件用户
  * （没装 IDE / 没在 IDE 登录过该账号）恒为空 —— 那正是「未开通」那类账号。
  * 故线上路径走本模块（签名远端），本地缓存只用于排查对账。
+ *
+ * ## 2026-11-25 HungerG：桌面身份只用于 app-only 模型
+ *
+ * 用本机账号对两站 `/api/v2/model/list?Encode=1` 做了真实只读对照（COSY-Version 1.1.79）：
+ * CLI `5/cli/agent/assistant` 没有 `hmodel`；桌面 `10/app/app/app` 的 `app` 场景
+ * 返回 `hmodel` / `HungerG`，且 `is_free=true`、`price_factor=0`，`minimal_version.cli`
+ * 设为 `9999.9999.9999`。团队/企业或未获活动资格的账号返回空/不含该条目。
+ *
+ * 因此 `QoderAuth.fetchModels` 保留 CLI 目录为主，只额外探测 app 目录并并入唯一的
+ * 远端 HungerG；失败/空结果不影响 CLI 目录，且仅 app-only 标记的 hmodel 在推理时
+ * 使用 app metadata 与 `session_type=app`。普通模型和联网搜索继续使用 CLI 身份。
+ * 目录落地日志记录 CLI/app 数量及 model-key 集合；不把限时 free 写入静态兜底表。
+ * 官方活动说明：https://docs.qoder.com/zh/events/hungerg-free 与
+ * https://docs.qoder.cn/events/hungerg-free。
  */
 
 import type { QoderCredential } from './qoder.js'
@@ -170,11 +184,75 @@ const EFFORT_ALIASES: ReadonlyMap<string, string> = new Map([
   ['off', 'none'],
 ])
 
-/** 读非空字符串字段。 */
+/**
+ * 读非空字符串字段。
+ *
+ * ⚠️ **本文件刻意并存两个读取器，别合并**（2026-11-18 自审登记）：
+ * - 本函数（**不 trim**）只用于**非本地化**字段 —— `window_start` / `window_end` /
+ *   `timezone` / `rule_id` / `key` / `display_name`。官方对窗口与 `rule_id` 是原样取值
+ *   （`oTe` 里没有 `Zq`），我们照抄这个口径；顺带的好处是**读不懂的窗口**在
+ *   `dailyUnusable` 的日志里能看到**上游原文**（带空白）而不是被我们改写过的一版。
+ * - {@link readTrimmed}（**trim**）只用于**本地化文本块**（`badge` / `description`），
+ *   因为官方 `Zq()` 对它们 trim，不 trim 会画出**空胶囊**（`"   "` 被当成有文案）。
+ * 合并任一方都会静默改掉另一格语义：合并成 trim ⇒ 日志/错误文案不再是上游原文；
+ * 合并成不 trim ⇒ 空胶囊回归。两者的分界是「这块文本要不要给人看」，不是风格。
+ */
 function readString(source: unknown, key: string): string | undefined {
   if (typeof source !== 'object' || source === null) return undefined
   const value = (source as Record<string, unknown>)[key]
   return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+/**
+ * 双语文本块的四键读取 —— **逐字对齐官方 `Yg1()`**（Qoder CN 0.5.11
+ * `out/renderer/assets/CAGvh22m.js`，2026-11-18 解出）。
+ *
+ * 官方那句（混淆后）是：
+ *
+ * ```js
+ * function Yg1(e, t) {
+ *   return e ? (B5(t) === 'zh' ? e.zh ?? e.cn_zh : e.en ?? e.en_us)
+ *              ?? e.zh ?? e.cn_zh ?? e.en ?? e.en_us : void 0
+ * }
+ * ```
+ *
+ * 即「**首选键 → 区域变体 → 四键兜底**」，取值前还要 `trim()`（官方 `Zq()`：
+ * `typeof v === 'string' ? v.trim() : ''`）。
+ *
+ * ⚠️ 本仓只存 zh/en 两格（下游 `promotionTooltip` 按读者语言挑），故各自的取值序为
+ * 中文格 `zh → cn_zh`、英文格 `en → en_us`；**跨语言兜底交给下游**（那里本来就有，
+ * 见下方 `readLocalizedPair` 里的说明）。只认 `zh`/`en` 的旧写法一旦国区改发
+ * `cn_zh`，徽标与悬停会**整条静默消失**（`qoderPromotionCandidate` 在没有 label 时
+ * 返回 undefined，且**不打日志**）。
+ *
+ * 证据强度如实标注（2026-11-18 两站零额度目录 GET）：CN 14 条里 2 条、国际版
+ * 17 条里 3 条带 `promotion`，`badge` / `description` 的键**都只有 `{en, zh}`**
+ * ⇒ 四键是「**结构上可达、当前零实测**」，不是正在发生的故障。
+ *
+ * 另一条同源判据：官方对 `badge` 与 `description` 用的是**同一个**四键解析器
+ * （`XS0`），故两者在这里也必须共用本函数 —— 各写一份就是同一个 schema 的两套判据。
+ */
+function readLocalizedPair(value: unknown): { zh?: string; en?: string } {
+  const zh = readTrimmed(value, 'zh') ?? readTrimmed(value, 'cn_zh')
+  const en = readTrimmed(value, 'en') ?? readTrimmed(value, 'en_us')
+  // ⚠️ **不在这里做跨语言兜底**：官方尾部那条 `?? e.zh ?? e.cn_zh ?? e.en ?? e.en_us`
+  // 的含义是「首选键都没有时用任意一个」，而本仓的下游**本来就**跨语言回落
+  // （`promotionBadgeLabel` 英文读者无 `labelEn` ⇒ 退回 `label`；`promotionTooltip`
+  // 的 `pickCopy` 同理）。在这里再填一遍 = 同一件事写两套兜底，两套迟早会漂移。
+  // 这一层只负责「每个语言槽认自己的两个键」。
+  return {
+    ...zh === undefined ? {} : { zh },
+    ...en === undefined ? {} : { en },
+  }
+}
+
+/** 读**去空白后**仍非空的字符串字段（官方 `Zq()` 的 trim 口径）。 */
+function readTrimmed(source: unknown, key: string): string | undefined {
+  if (typeof source !== 'object' || source === null) return undefined
+  const value = (source as Record<string, unknown>)[key]
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length === 0 ? undefined : trimmed
 }
 
 /** 把任意值收窄成记录（数组与非对象都返回 undefined，与官方 `JsA()` 同口径）。 */
@@ -415,14 +493,26 @@ function parsePromotion(raw: unknown): QoderModelPromotion | undefined {
     && windowStart === undefined && windowEnd === undefined) {
     return undefined
   }
-  const badgeZh = readString(record.badge, 'zh')
+  // 徽标与说明**共用**官方的四键解析器（`XS0` 对两者一视同仁）：
+  // `badge` 是行上的短标签，`description` 是**悬停那句上游原话**（官方把它当
+  // `promotionDescription` 塞进条目 detail，见 `Yg1(e.promotion?.description, …)`）。
+  const badge = readLocalizedPair(record.badge)
+  const description = readLocalizedPair(record.description)
+  // 徽标腿（issue #101）：时区与规则 id 都是**上游声明的原样事实**。
+  const timezone = readString(record, 'timezone')
+  const ruleId = readString(record, 'rule_id') ?? readString(record, 'ruleId')
   return {
     active: record.active === true,
     ...discountFactor === undefined ? {} : { discountFactor },
     ...beforePromotionPriceFactor === undefined ? {} : { beforePromotionPriceFactor },
     ...windowStart === undefined ? {} : { windowStart },
     ...windowEnd === undefined ? {} : { windowEnd },
-    ...badgeZh === undefined ? {} : { badgeZh },
+    ...badge.zh === undefined ? {} : { badgeZh: badge.zh },
+    ...badge.en === undefined ? {} : { badgeEn: badge.en },
+    ...description.zh === undefined ? {} : { descriptionZh: description.zh },
+    ...description.en === undefined ? {} : { descriptionEn: description.en },
+    ...timezone === undefined ? {} : { timezone },
+    ...ruleId === undefined ? {} : { ruleId },
   }
 }
 
@@ -541,6 +631,27 @@ export interface QoderRemoteCatalogOptions {
   fetcher?: typeof fetch
   /** 单次请求预算（毫秒）；缺省 {@link QODER_CATALOG_TIMEOUT_MS}。 */
   timeoutMs?: number
+  /** 覆盖当前目录请求身份；缺省保持产品的 CLI identity。 */
+  metadata?: QoderProduct['clientMetadata']
+  /** app-only 二级目录的空响应属于不符合资格，允许返回空数组。 */
+  allowEmpty?: boolean
+}
+
+/**
+ * 把桌面 app 目录中 CLI 缺失的 HungerG 单独并入；其余 app-only 模型不扩展。
+ * 只有追加项标记 `requiresAppIdentity`，免费标记与倍率仍直接来自上游响应。
+ */
+export function mergeQoderAppOnlyModels(
+  cliModels: readonly QoderFallbackModel[],
+  appModels: readonly QoderFallbackModel[],
+): QoderFallbackModel[] {
+  const cliIds = new Set(cliModels.map((model) => model.id))
+  const cliNames = new Set(cliModels.map((model) => model.name.trim().toLowerCase()))
+  const appOnlyHungerG = appModels
+    .filter((model) => model.name.trim().toLowerCase() === 'hungerg')
+    .filter((model) => !cliIds.has(model.id) && !cliNames.has(model.name.trim().toLowerCase()))
+    .map((model) => ({ ...model, requiresAppIdentity: true }))
+  return [...cliModels, ...appOnlyHungerG]
 }
 
 /**
@@ -573,7 +684,7 @@ export async function fetchQoderRemoteModels(
     client = await QoderEncryptedInfer.create({
       user: { uid, securityOauthToken: credential.security_oauth_token ?? credential.access_token },
       machineId: credential.machine_id,
-      metadata: { ...product.clientMetadata },
+      metadata: { ...(options.metadata ?? product.clientMetadata) },
       host: product.encryptedInferBase,
     })
     const request = client.prepareRequest(
@@ -603,7 +714,7 @@ export async function fetchQoderRemoteModels(
         `模型目录响应形状非法（无 ${QODER_CATALOG_SCENES.join(' / ')} 场景数组）`,
       )
     }
-    if (models.length === 0) throw new Error('模型目录响应为空')
+    if (models.length === 0 && !options.allowEmpty) throw new Error('模型目录响应为空')
     return models
   } catch (error) {
     // wasm trap（裸 `unreachable`）在 glue 层已被改写，这里再兜一次，

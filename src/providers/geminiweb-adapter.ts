@@ -25,7 +25,12 @@ import type { GenerateOptions, LlmModelInfo, LlmResolvedModelInfo, StreamChunk }
 import { providerCatalogVisible, type AccountPool } from '../../vendor/src/account-pool.js'
 import { consumeOpenAiSse, serializeMessages } from '../../vendor/src/openai-compat.js'
 import { invalidateCatalogCache, isCatalogFreshFor } from '../../vendor/src/model-catalog.js'
-import type { GeminiWebBackend } from './geminiweb-backend.js'
+import {
+  classifyGeminiWebProxyFailure,
+  explainGeminiWebProxyFailure,
+  type GeminiWebBackend,
+  type GeminiWebProxyRecovery,
+} from './geminiweb-backend.js'
 
 const PROVIDER_ID = 'geminiweb'
 const THINKING_SUFFIX = '-thinking'
@@ -307,39 +312,95 @@ export class GeminiWebAdapter extends LlmAdapter {
     const targetModel = resolveGeminiWebModelId(String(options.model), options.reasoningEffort, this.remoteAllIds)
     const body = toBackendBody(options, targetModel)
 
-    let response: Response
-    try {
-      response = await this.fetchImpl(`${baseURL}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify(body),
-        ...(options.signal === undefined ? {} : { signal: options.signal }),
-      })
-    } catch (error) {
-      const aborted = (error as { name?: string }).name === 'AbortError'
-      throw new LlmError(
-        aborted ? 'geminiweb: 请求已取消' : `geminiweb: 无法连接本地后端（${baseURL}）—— ${String(error)}`,
-        'SERVER',
-      )
+    const sendCompletion = async (): Promise<Response> => {
+      try {
+        return await this.fetchImpl(`${baseURL}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify(body),
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+        })
+      } catch (error) {
+        const aborted = (error as { name?: string }).name === 'AbortError'
+        throw new LlmError(
+          aborted ? 'geminiweb: 请求已取消' : `geminiweb: 无法连接本地后端（${baseURL}）—— ${String(error)}`,
+          'SERVER',
+        )
+      }
     }
 
-    if (!response.ok) {
-      const raw = await response.text().catch(() => '')
+    const extractErrorDetail = async (resp: Response): Promise<string> => {
+      const raw = await resp.text().catch(() => '')
       let detail = raw.trim().slice(0, 300)
       try {
         const parsed = JSON.parse(raw) as { error?: { message?: unknown }; detail?: unknown }
         const msg = parsed.error?.message ?? parsed.detail
         if (typeof msg === 'string' && msg.trim().length > 0) detail = msg.trim()
       } catch { /* 非 JSON */ }
+      return detail
+    }
+
+    let response = await sendCompletion()
+    let detail = response.ok ? '' : await extractErrorDetail(response)
+
+    if (!response.ok) {
+      const kind = classifyGeminiWebProxyFailure(detail)
+      if (kind !== null) {
+        const backendAny = this.options.backend as Partial<GeminiWebBackend>
+        let recovery: Partial<GeminiWebProxyRecovery> = {}
+        if (kind === 'unavailable' && typeof backendAny.recoverCooledProxies === 'function') {
+          try {
+            recovery = await backendAny.recoverCooledProxies()
+          } catch (error) {
+            recovery = {
+              action: 'error',
+              origin: this.options.backend.endpoint().origin,
+              message: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+            }
+          }
+          if (recovery.action === 'reset') {
+            this.options.warn?.(
+              `[geminiweb] 代理池处于熔断冷却，已自动重置熔断（ids=${(recovery.ids ?? []).join(',') || 'none'}）并重试一次`,
+            )
+            response = await sendCompletion()
+            if (response.ok) {
+              backendAny.noteProxyHealthy?.(this.options.backend.endpoint().origin)
+            } else {
+              detail = await extractErrorDetail(response)
+              const retryKind = classifyGeminiWebProxyFailure(detail)
+              if (retryKind !== null) {
+                const retryRecovery: Partial<GeminiWebProxyRecovery> = retryKind === 'dial'
+                  ? { action: 'retried', origin: this.options.backend.endpoint().origin }
+                  : {
+                      action: 'held',
+                      origin: this.options.backend.endpoint().origin,
+                      ...(recovery.backoffMs === undefined ? {} : { backoffMs: recovery.backoffMs }),
+                    }
+                const message = `geminiweb: ${explainGeminiWebProxyFailure(retryKind, detail, retryRecovery)}`
+                this.options.warn?.(message)
+                throw new LlmError(message, 'SERVER', { status: 502 })
+              }
+            }
+          }
+        }
+        if (!response.ok) {
+          const message = `geminiweb: ${explainGeminiWebProxyFailure(kind, detail, recovery)}`
+          this.options.warn?.(message)
+          throw new LlmError(message, 'SERVER', { status: response.status >= 500 ? response.status : 502 })
+        }
+      }
+    } else {
+      (this.options.backend as Partial<GeminiWebBackend>).noteProxyHealthy?.(this.options.backend.endpoint().origin)
+    }
+
+    if (!response.ok) {
       if (response.status === 401) {
-        throw new LlmError(
-          `geminiweb: Cookie 登录态可能已失效（HTTP 401）—— ${detail}。请重新从无痕窗口复制 Cookie 导入。`,
-          'FORBIDDEN',
-          { status: 401 },
-        )
+        const message = `geminiweb: Cookie 登录态可能已失效（HTTP 401）—— ${detail}。请重新从无痕窗口复制 Cookie 导入。`
+        this.options.warn?.(message)
+        throw new LlmError(message, 'FORBIDDEN', { status: 401 })
       }
       throw new LlmError(
         `geminiweb: HTTP ${response.status} — ${detail}`,

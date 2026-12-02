@@ -1310,6 +1310,17 @@ export class AccioAdapter extends LlmAdapter {
       // ⚠️ **只在成功赋值后**记时刻：失败/空结果不写，否则一次抖动会把上界
       //    刷新掉、下轮还要等满 20 分钟才发现上游没恢复。
       this.catalogAt = this.options.now?.() ?? Date.now()
+              /**
+         * ★ **落盘（SWR 写盘那一半）** —— 2026-11-20，与 `buddy-adapter` 同款。
+         *
+         * ⚠️ 本家**只有一个目录来源** ⇒ 「拿到非空目录」即 `complete`
+         *（与 `RemoteCatalogGate` 对裸布尔的归一化口径一致：`complete = got`）。
+         * 故不需要额外的完整性判据。
+         *
+         * ⚠️ 只写**非空**目录：空目录若覆盖磁盘上更好的旧缓存，下次启动会更差。
+         * 那一层由 `writeCatalogCache` 自己挡（`entries.length === 0` 直接返回 false）。
+         */
+        this.catalog.rememberForDisk?.(this.syncCatalogEntries())
       return true
     })
   }
@@ -2061,6 +2072,20 @@ export class AccioAdapter extends LlmAdapter {
     const headers = accioHeaders({
       utdid: this.utdid,
       ...credential.sgcookie === undefined ? {} : { sgcookie: credential.sgcookie },
+      /**
+       * ★★★ **推理也必须带团队身份**（issue #177）。
+       *
+       * 只修额度查询是不够的：那样会变成「面板看到 8000，但一推理还是烧个人额度」——
+       * 比现在更难排查（数字对了、行为还是错的）。
+       */
+      ...credential.teamId === undefined ? {} : { teamId: credential.teamId },
+      ...credential.routeRegion === undefined ? {} : { routeRegion: credential.routeRegion },
+      /**
+       * ★ **`x-package-region: GLOBAL`**（issue #177 作者实测有效）：
+       * 国际站带上后 **30 个可见模型含 9 个 GPT**；不带给 16 条、无 GPT。
+       * ⚠️ 只对 `global` 生效（`accioHeaders` 内部判断，`cn` 未实测不发）。
+       */
+      region: credential.region,
     })
     try {
       const response = await this.fetchImpl(url, {

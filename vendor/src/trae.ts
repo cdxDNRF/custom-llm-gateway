@@ -36,6 +36,7 @@
 
 import { createHash } from 'node:crypto'
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
+import { readCacheTokenCount } from './cache-token-count.js'
 import { jwtExpiresAtMs } from './buddy.js'
 import { TRAE_CHANNELS, type TraeProduct } from './trae-product.js'
 
@@ -729,6 +730,24 @@ export interface TraeRemoteModel {
    */
   discountEndsAtSec?: number
   /**
+   * **闲时折扣**（`activity_discount.data.off_peak`）—— 未决的形状，
+   * 「此刻是不是闲时」由装配点现算（见 src/model-promotions.ts 的
+   * `traePromotionCandidate`）。
+   *
+   * ⚠️⚠️ 这条与上面的 `originalCreditsRate` **不是同一件事，也不重叠**。
+   * 真机（2026-11-17，51 条带 activity_discount 的行）：
+   * - `current.discount_type` 只有 `subsidy`(13) 与 `none`(38) 两种取值；
+   * - 全部 32 条带 `off_peak` 的行，`current` 都是 `none` 且
+   *   `before_consumption_rate === consumption_rate` ⇒ 现有价格腿
+   *   （`readActivityDiscount`）**必然返回 undefined**，箭头永远不亮；
+   * - 而折后价只写在 `data.off_peak.after_consumption_rate`
+   *   （实测 DeepSeek-V4-Flash `0.2 → 0.1`、V4-Pro `0.72 → 0.36`、
+   *   V4.1-Flash `0.12 → 0.06`，`discount: 50`）。
+   * ⇒ 也就是说本仓此前**从未读过**这个分支。这里补的是解析，
+   *   展示（徽标）在适配器侧按「此刻」判定。
+   */
+  offPeakDiscount?: TraeOffPeakDiscount
+  /**
    * 用途（`usage`），如 `"chat_completion"`、`"multimodal"` 等。
    *
    * `batch_get_detail_param` 响应的每条 `config_info_list` 条目都有该字段，
@@ -1058,6 +1077,144 @@ export function readActivityDiscount(
   return endsAtSec === undefined ? { originalRate: before } : { originalRate: before, endsAtSec }
 }
 
+/** 闲时窗口的**一条**时段（当日分钟数，起点含、终点不含）。 */
+export interface TraeOffPeakWindow {
+  /** ISO 序：1=周一 … 7=周日。**缺席** = 每天（上游两种形态都实测到了）。 */
+  weekdays?: number[]
+  startMinute: number
+  /** 实测可为 `1440` = 到当日结束（**不是**次日 00:00 的另一件事）。 */
+  endMinute: number
+}
+
+/** `activity_discount.data.off_peak` 的已解析形状（结构与 model-promotions 的 `TraeOffPeakInput` 同形）。 */
+export interface TraeOffPeakDiscount {
+  beforeRate: number
+  rate: number
+  /** 上游 `discount` = **支付比例**百分数（实测 50 = 半价、100 = 原价）。 */
+  discountPercent?: number
+  /**
+   * 上游 `time_zone`。
+   *
+   * ⚠️ **实测 32 条带 off_peak 的行里只有 6 条下发**（`off_peak_member_discount_18_9`
+   * 那批给 `Asia/Shanghai`，`off_peak_discount` 那批完全不给）⇒ 兜底时区是
+   * **主路径**。兜底值必须与展示腿同值，见 model-promotions 模块头那条警告。
+   */
+  timeZone?: string
+  subKey?: string
+  windows: TraeOffPeakWindow[]
+  /**
+   * 上游**是否声明过** `time_windows`（哪怕一条都读不出）。
+   *
+   * 区分「没声明时段」（= 全天，真机不存在这种行但要兼容）与「声明了却读不懂」
+   * （= 规则看不清，**不得**当成全天）。缺这一位时展示层只能拿到 `windows: []`，
+   * 两者同形 ⇒ 读不懂的行会被画成 24/7 常亮（PR #106 双审计 P1-1）。
+   */
+  windowsDeclared: boolean
+}
+
+/**
+ * 解析 `activity_discount.data.off_peak` —— 闲时折扣的**规则**，不是「此刻的结论」。
+ *
+ * ## 为什么不能并入 `readActivityDiscount`
+ *
+ * 那三条判据（`discount_type !== 'none'`、`before > after`）是**价格腿**对
+ * `current` 的读法，而 `current` 在闲时条目上恒为 `none` + `before === rate`。
+ * 把两支混进一个函数会让「现在多少钱」与「闲时多少钱」共用一个布尔 ——
+ * 正是本仓「一文件两套同义判据」要修的形状。
+ *
+ * ## 判据
+ *
+ * 1. `display_contact_config` 是**一个 JSON 字符串**（与倍率、折扣同一份文档，
+ *    直接读字段永远得到 undefined）；
+ * 2. `activity_discount.enable !== false`（**缺省即启用**）；
+ * 3. 只认 `data.off_peak` 这一支。`member` / `subsidy` **不产出候选**：它们是
+ *    「另一条付费路径的价格对比」，没有「此刻生效」的判据 —— 参考实现同判据，
+ *    且真机上把 member 当折扣画会**凭空多打一折**（`off_peak_member_discount_18_9`
+ *    的两条路是**不叠加**的：会员全天 0.06、免费用户闲时 0.06，写成 0.03 就是说谎）。
+ * 4. `time_windows` 原样带出（含非法项），**换算与丢弃在展示层**
+ *    （`traePromotionCandidate`）—— 两层各判一次会漂移。
+ *
+ * ⚠️ **不读 `features`**：那是参考实现走 SOLO Remote 目录时的第二个载体；
+ * 本家只拉 `batch_get_detail_param`，真机 51 条全部落在
+ * `display_contact_config` 上。为没测到的形态开一条路 = 写死代码。
+ */
+export function readTraeOffPeakDiscount(
+  entry: Record<string, unknown>,
+): TraeOffPeakDiscount | undefined {
+  const raw = entry.display_contact_config ?? entry.DisplayContactConfig
+  if (typeof raw !== 'string' || raw.length === 0) return undefined
+  const config = parseJsonObject(raw)
+  if (config === undefined) return undefined
+  const discount = config.activity_discount ?? config.ActivityDiscount
+  const discountRecord = asRecordObject(discount)
+  if (discountRecord === undefined) return undefined
+  if (readBooleanField(discountRecord, 'enable') === false) return undefined
+  // ⚠️ 不能写 `readStringField(...) ?? readStringField(...)`：`readStringField` 读不到时
+  // 返回的是**空串**而不是 undefined，`??` 只对 null/undefined 生效 ⇒ 第二个键
+  // **永远走不到**（本 PR 返工时被 `sub_key` 那条用例咬出来，两种写法都实测见过）。
+  const subKeyCamel = readStringField(discountRecord, 'subKey')
+  const subKey = subKeyCamel.length > 0 ? subKeyCamel : readStringField(discountRecord, 'sub_key')
+  // ⚠️ 会员 / 补贴子键是**另一条付费路径**，不是闲时折扣：真机
+  // `off_peak_member_discount_18_9` 的两条路**不叠加**（会员全天 0.06、免费闲时 0.06），
+  // 当折扣并排画会凭空多打一折。文档与模块注释一直这么写，而实现原先**只看
+  // `data.off_peak` 这一支存在与否**、从不看子键 ⇒ 真机 6/32 条会员行照样产候选
+  // （PR #106 对抗审计 P1）。未知子键放行：上游新增形态时宁可多画也不要静默丢。
+  if (subKey !== undefined && /member|subsidy/i.test(subKey)) return undefined
+  const data = asRecordObject(discountRecord.data ?? discountRecord.Data)
+  const offPeak = data === undefined ? undefined : asRecordObject(data.off_peak ?? data.OffPeak)
+  if (offPeak === undefined) return undefined
+  const before = readNumberField(offPeak, 'before_consumption_rate')
+  const rate = readNumberField(offPeak, 'after_consumption_rate')
+  // 数字闸门：取不到就是**没有这条规则**（不是「0 折」）。
+  if (before === undefined || rate === undefined) return undefined
+  const windows: TraeOffPeakWindow[] = []
+  const rawWindows = offPeak.time_windows
+  // 「声明过」的判据 = 该键存在**且不是空数组**：
+  //   - 缺键 / `null`    ⇒ 没声明时段（= 全天活动，不警告）；
+  //   - `[]`             ⇒ 上游主动表达「没有时段」，同样算没声明；
+  //   - 非空数组（含元素全读不懂）⇒ 声明了，但可能一条都活不下来；
+  //   - 非数组（字符串 / 对象 / 数字）⇒ 声明了，但编码完全看不懂。
+  // 后两种必须能让展示层判成「不可用」：`windows` 都是 `[]`，光看结果分不出来。
+  const windowsDeclared = Array.isArray(rawWindows)
+    ? rawWindows.length > 0
+    : rawWindows !== undefined && rawWindows !== null
+  if (Array.isArray(rawWindows)) {
+    for (const item of rawWindows) {
+      const record = asRecordObject(item)
+      if (record === undefined) continue
+      const startMinute = readNumberField(record, 'start_minute')
+      const endMinute = readNumberField(record, 'end_minute')
+      if (startMinute === undefined || endMinute === undefined) continue
+      const weekdays = Array.isArray(record.weekdays)
+        ? record.weekdays.filter((day: unknown): day is number => typeof day === 'number' && Number.isInteger(day))
+        : undefined
+      windows.push({
+        startMinute,
+        endMinute,
+        ...weekdays === undefined ? {} : { weekdays },
+      })
+    }
+  }
+  const timeZone = readStringField(offPeak, 'time_zone')
+  const discountPercent = readNumberField(offPeak, 'discount')
+  return {
+    beforeRate: before,
+    rate,
+    ...discountPercent === undefined ? {} : { discountPercent },
+    ...timeZone.length > 0 ? { timeZone } : {},
+    ...subKey === undefined || subKey.length === 0 ? {} : { subKey },
+    windows,
+    windowsDeclared,
+  }
+}
+
+/** 记录型值的窄化：非对象（含 null 与数组）返回 undefined。 */
+function asRecordObject(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined
+}
+
 /** 宽松解析 JSON 对象字符串；非对象（数组/标量/非法 JSON）返回 undefined。 */
 function parseJsonObject(raw: string): Record<string, unknown> | undefined {
   try {
@@ -1116,6 +1273,8 @@ function parseTraeConfigEntry(
   // 计费：`display_contact_config` 里的倍率与活动折扣（两次 JSON.parse）。
   const creditsRate = readConsumptionRate(entry)
   const discount = readActivityDiscount(entry)
+  // 闲时折扣：与上一条**互不重叠**的两支（见 readTraeOffPeakDiscount 的说明）。
+  const offPeakDiscount = readTraeOffPeakDiscount(entry)
   return {
     id,
     name,
@@ -1135,6 +1294,7 @@ function parseTraeConfigEntry(
     ...creditsRate === undefined ? {} : { creditsRate },
     ...discount === undefined ? {} : { originalCreditsRate: discount.originalRate },
     ...discount?.endsAtSec === undefined ? {} : { discountEndsAtSec: discount.endsAtSec },
+    ...offPeakDiscount === undefined ? {} : { offPeakDiscount },
   }
 }
 
@@ -1909,7 +2069,7 @@ export function traeUsageFromTokenUsage(raw: Record<string, unknown>): TokenUsag
     typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined
 
   const promptTokens = num(raw.prompt_tokens)
-  const cacheRead = num(raw.cache_read_input_tokens)
+  const cacheRead = readCacheTokenCount(raw.cache_read_input_tokens)
   const cacheWrite = num(raw.cache_creation_input_tokens)
   const completionTokens = num(raw.completion_tokens)
   const reasoningTokens = num(raw.reasoning_tokens)
@@ -1921,7 +2081,7 @@ export function traeUsageFromTokenUsage(raw: Record<string, unknown>): TokenUsag
   return {
     inputTokens,
     outputTokens: completionTokens ?? 0,
-    ...cacheRead !== undefined && cacheRead > 0 ? { cacheReadTokens: cacheRead } : {},
+    ...cacheRead !== undefined ? { cacheReadTokens: cacheRead } : {},
     ...cacheWrite !== undefined && cacheWrite > 0 ? { cacheWriteTokens: cacheWrite } : {},
     ...reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {},
   }

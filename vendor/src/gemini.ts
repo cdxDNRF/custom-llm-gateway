@@ -410,6 +410,8 @@ export type GeminiTier = 'low' | 'medium' | 'high' | 'tiered'
 
 /** 主模型上游名（**不带**档位后缀，后缀由 {@link geminiModelSpec} 拼）。 */
 export const GEMINI_UPSTREAM_FLASH = 'gemini-3.8-flash'
+/** Gemini 4 Hydrogen Sonar 上游名（实测仅认裸名，带档位后缀会 404）。 */
+export const GEMINI_UPSTREAM_4_HYDROGEN_SONAR = 'gemini-4-hydrogen-sonar'
 /** Gemini 3 Flash 上游名（实测仅认裸名，带档位后缀会 404）。 */
 export const GEMINI_UPSTREAM_3_FLASH = 'gemini-3-flash'
 /** Gemini 2.5 Pro 上游名（实测仅认裸名，带档位后缀会 404）。 */
@@ -463,13 +465,24 @@ export interface GeminiModelEntry {
 /**
  * 静态模型表（不主动周期性探测，避免烧配额打进 429）。
  *
- * 暴露 3 条实测被 Cloud Code Assist 识别且支持 4 档 thinkingBudget 的模型：
+ * 暴露 4 条实测被 Cloud Code Assist 识别且支持 4 档 thinkingBudget 的模型：
+ * - `gemini-4-hydrogen-sonar`（上游裸名直发，2026-12 实测）
  * - `gemini-3.8-flash`（上游需拼 `-<tier>` 后缀）
  * - `gemini-3-flash`（上游裸名直发）
  * - `gemini-2.5-pro`（上游裸名直发）
  * ⚠️ **不暴露 lite**（用户 2026-10-03 拍板）：上游恒 404，暴露即坑。
  */
 export const GEMINI_FALLBACK_MODELS: readonly GeminiModelEntry[] = [
+  {
+    id: GEMINI_UPSTREAM_4_HYDROGEN_SONAR,
+    name: 'Gemini 4 Hydrogen Sonar',
+    contextWindow: GEMINI_CONTEXT_WINDOW,
+    maxTokens: GEMINI.maxOutputTokens,
+    supportsImage: true,
+    effortOptions: GEMINI_EFFORT_IDS,
+    defaultEffort: GEMINI_DEFAULT_EFFORT,
+    needsEffortSuffix: false,
+  },
   {
     id: GEMINI_UPSTREAM_FLASH,
     name: 'Gemini 3.8 Flash',

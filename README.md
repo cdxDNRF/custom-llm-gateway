@@ -53,7 +53,7 @@ Web 控制台（`http://127.0.0.1:8790/`）提供：
 
 ---
 
-## 已支持渠道（20 家）
+## 已支持渠道（23 家）
 
 默认仅开启少数通用渠道，其余均可在控制台右上角「供应商开关」中按需开启：
 
@@ -79,6 +79,9 @@ Web 控制台（`http://127.0.0.1:8790/`）提供：
 | `aistudio` | AI Studio (API Key) | 3918 | 关 | ✅ | — | — | Gemini REST（亦提供 `/v1/decisions`） |
 | `vertex` | Vertex AI (GCP) | 3919 | 关 | ✅ | — | — | Service Account OAuth + `/endpoints/openapi` |
 | `geminiweb` | Gemini Web | 3920 | 关 | ✅ | — | — | 网页端 Cookie + 托管本地 `gemini-web2api-go` 后端 |
+| `doubao` | 豆包 (Doubao) | 3921 | 关 | ✅ | ✅ | ✅ | 网页端 Cookie（`sessionid`）+ 会话复用 + 沙箱签到 |
+| `today` | Today (国内版) | 3922 | 关 | ✅ | — | ✅ | `todayai.cn` Cookie 换 JWT + 轮询对话 |
+| `todayintl` | Today (国际版) | 3923 | 关 | ✅ | — | ✅ | `today.ai` Cookie 换 JWT + 轮询对话 |
 
 ### 特殊渠道配置
 

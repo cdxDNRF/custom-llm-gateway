@@ -89,6 +89,7 @@ node -e '
     // 校验严格，`{type:'array'}` 不带 `items` 会 400（ZCode/OpenCode 的
     // `constraints` 参数就是这样）。这条是本机必保的修复。
     ["array items 补全",        "vendor/src/gemini.ts",         "out.items ="],
+    ["gemini-4-hydrogen-sonar 模型条目", "vendor/src/gemini.ts", "GEMINI_UPSTREAM_4_HYDROGEN_SONAR = \x27gemini-4-hydrogen-sonar\x27"],
     ["gemini-3-flash 模型条目", "vendor/src/gemini.ts",         "GEMINI_UPSTREAM_3_FLASH = \x27gemini-3-flash\x27"],
     ["gemini-2.5-pro 模型条目", "vendor/src/gemini.ts",         "GEMINI_UPSTREAM_2_5_PRO = \x27gemini-2.5-pro\x27"],
     ["gemini 验证链接提取",     "vendor/src/gemini-credits.ts", "export function extractGeminiValidationUrl"],
@@ -301,7 +302,15 @@ node --import tsx/esm --input-type=module -e '
     extractGeminiValidationUrl,
     fetchGeminiCreditBalance,
   } from "./vendor/src/gemini-credits.ts"
-  import { GEMINI } from "./vendor/src/gemini.ts"
+  import { GEMINI, geminiFallbackEntries, geminiModelSpec } from "./vendor/src/gemini.ts"
+
+  assert.ok(geminiFallbackEntries().some((m) => m.id === "gemini-4-hydrogen-sonar"))
+  const h4Spec = geminiModelSpec("gemini-4-hydrogen-sonar", "high")
+  assert.equal(h4Spec.upstream, "gemini-4-hydrogen-sonar")
+  assert.equal(h4Spec.thinkingBudget, 10_000)
+  const h4Tiered = geminiModelSpec("gemini-4-hydrogen-sonar", "tiered")
+  assert.equal(h4Tiered.upstream, "gemini-4-hydrogen-sonar")
+  assert.equal(h4Tiered.thinkingBudget, -1)
 
   const sample403 = JSON.stringify({
     error: {
@@ -421,7 +430,10 @@ node --import tsx/esm --input-type=module -e '
   import { CodeArtsAdapter } from "./vendor/src/llm-adapter.ts"
   import { OfficeAceAdapter } from "./vendor/src/officeace-adapter.ts"
   import { CODEBUDDY } from "./vendor/src/product.ts"
+  import { setCatalogCacheEnabledForTest } from "./vendor/src/model-catalog-cache.ts"
   import { refreshModels } from "./src/core/provider-common.ts"
+
+  setCatalogCacheEnabledForTest(false)
 
   // 1) BuddyAdapter: TTL 内点「重拉」不能退化成 16 个静态兜底模型，且必须同步到上游新增模型；
   //    拉取失败时必须保留上一次完整目录，且处于失败冷却中点「重拉」也能立即重试。
@@ -519,7 +531,14 @@ node --import tsx/esm --input-type=module -e '
 echo "⑪ Gemini Web 渠道回归（Cookie 校验 / CiteFilter 流式去引用 / 思考档位折叠与路由）…"
 node --import tsx/esm --input-type=module -e '
   import assert from "node:assert/strict"
+  import http from "node:http"
+  import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
+  import { tmpdir } from "node:os"
+  import path from "node:path"
   import {
+    GeminiWebBackend,
+    classifyGeminiWebProxyFailure,
+    explainGeminiWebProxyFailure,
     parseGeminiWebCookie,
     parseGeminiWebSignIn,
     GEMINI_WEB_PINS,
@@ -617,7 +636,201 @@ node --import tsx/esm --input-type=module -e '
   assert.equal(capturedBody.model, "gemini-4-hydrogen-thinking")
   assert.equal(text, "Answer ok")
   assert.equal(reasoning, "Think")
+
+  // 5) GeminiWebBackend.checkCookie / listProxies 管理检测回归（本地 mock 后端）
+  const mockDir = mkdtempSync(path.join(tmpdir(), "gw-check-"))
+  let checkFailMode = false
+  const srv = http.createServer((req, res) => {
+    if (req.url === "/v1/models") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ data: [] }))
+      return
+    }
+    if (req.url === "/admin/api/proxies") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ items: [{ id: 1, name: "dsh-llm-gateway", url: "http://127.0.0.1:7897", enabled: true, fail_count: 0 }] }))
+      return
+    }
+    if (req.url === "/admin/api/cookies/2/check" && req.method === "POST") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify(checkFailMode
+        ? { ok: false, detail: "Cookie 已过期（401）", took_ms: 120 }
+        : { ok: true, detail: "登录态有效", proxy_name: "dsh-llm-gateway", took_ms: 210 }))
+      return
+    }
+    res.writeHead(404).end()
+  })
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r))
+  const port = srv.address().port
+  try {
+    mkdirSync(path.join(mockDir, "bin"), { recursive: true })
+    writeFileSync(path.join(mockDir, "bin", process.platform === "win32" ? "gemini-web2api-go.exe" : "gemini-web2api-go"), "stub")
+    writeFileSync(path.join(mockDir, "config.json"), JSON.stringify({ host: "127.0.0.1", port }))
+    writeFileSync(path.join(mockDir, "secrets.json"), JSON.stringify({ apiKey: "gw_test", adminToken: "adm_test" }))
+    const backend = new GeminiWebBackend({ dataDir: mockDir })
+    const proxies = await backend.listProxies()
+    assert.equal(proxies.length, 1)
+    const okRes = await backend.checkCookie(2)
+    assert.equal(okRes.ok, true)
+    assert.equal(okRes.detail, "登录态有效")
+    assert.equal(okRes.proxyName, "dsh-llm-gateway")
+    checkFailMode = true
+    const badRes = await backend.checkCookie(2)
+    assert.equal(badRes.ok, false)
+    assert.match(badRes.detail, /过期/)
+  } finally {
+    await new Promise((r) => srv.close(r))
+    rmSync(mockDir, { recursive: true, force: true })
+  }
+
+  // 6) 代理熔断自动解封一次 + 防死循环退避回归（移植自 magpie-gemini-web 5b155dd）
+  assert.equal(classifyGeminiWebProxyFailure("proxy_unavailable: all proxies in cooldown"), "unavailable")
+  assert.equal(classifyGeminiWebProxyFailure("upstream error: proxyconnect tcp: dial tcp 127.0.0.1:7897: connect: connection refused"), "dial")
+  assert.equal(classifyGeminiWebProxyFailure("unauthorized"), null)
+  assert.match(explainGeminiWebProxyFailure("dial", "dial tcp 127.0.0.1:7897: connection refused", { action: "retried" }), /127\.0\.0\.1:7897.*拒绝连接/)
+
+  const pDir = mkdtempSync(path.join(tmpdir(), "gw-proxy-rec-"))
+  let resetCalls = 0
+  let failCount = 3
+  let chatCalls = 0
+  const pSrv = http.createServer((req, res) => {
+    if (req.url === "/v1/models") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ data: [{ id: "gemini-4-hydrogen" }] }))
+      return
+    }
+    if (req.url === "/admin/api/proxies") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ items: [{ id: 1, name: "dsh-llm-gateway", url: "http://127.0.0.1:7897", enabled: true, fail_count: failCount }] }))
+      return
+    }
+    if (req.url === "/admin/api/proxies/1/reset" && req.method === "POST") {
+      resetCalls += 1
+      failCount = 0
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+    if (req.url === "/v1/chat/completions") {
+      chatCalls += 1
+      if (chatCalls === 1) {
+        res.writeHead(502, { "content-type": "application/json" })
+        res.end(JSON.stringify({ error: { message: "proxy_unavailable" } }))
+        return
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.end("data: " + JSON.stringify({ choices: [{ index: 0, delta: { content: "recovered" }, finish_reason: "stop" }] }) + "\n\ndata: [DONE]\n\n")
+      return
+    }
+    res.writeHead(404).end()
+  })
+  await new Promise((r) => pSrv.listen(0, "127.0.0.1", r))
+  const pPort = pSrv.address().port
+  try {
+    mkdirSync(path.join(pDir, "bin"), { recursive: true })
+    writeFileSync(path.join(pDir, "bin", process.platform === "win32" ? "gemini-web2api-go.exe" : "gemini-web2api-go"), "stub")
+    writeFileSync(path.join(pDir, "config.json"), JSON.stringify({ host: "127.0.0.1", port: pPort }))
+    writeFileSync(path.join(pDir, "secrets.json"), JSON.stringify({ apiKey: "gw_test", adminToken: "adm_test" }))
+    const pBackend = new GeminiWebBackend({ dataDir: pDir })
+    const pAdapter = new GeminiWebAdapter({ backend: pBackend, accountPool: fakePool })
+    let outText = ""
+    for await (const c of pAdapter.stream({
+      provider: "geminiweb",
+      model: "gemini-4-hydrogen",
+      messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+    })) {
+      if (c.type === "text-delta") outText += c.text
+    }
+    assert.equal(outText, "recovered")
+    assert.equal(resetCalls, 1)
+    assert.equal(chatCalls, 2)
+    // 成功后 hold 已清除：若再次熔断可再次立即解封
+    failCount = 2
+    const secondLift = await pBackend.recoverCooledProxies()
+    assert.equal(secondLift.action, "reset")
+    assert.equal(resetCalls, 2)
+    // 未成功前的保护期内，相同熔断指纹返回 held（不重复刷 reset）
+    failCount = 2
+    const heldLift = await pBackend.recoverCooledProxies()
+    assert.equal(heldLift.action, "held")
+    assert.equal(resetCalls, 2)
+  } finally {
+    await new Promise((r) => pSrv.close(r))
+    rmSync(pDir, { recursive: true, force: true })
+  }
 ' && ok "Gemini Web 渠道回归测试通过" || bad "Gemini Web 渠道回归测试失败"
+
+echo "⑫ 豆包 / Today / TodayIntl 新渠道接入回归测试"
+node --import tsx/esm -e '
+  import assert from "node:assert/strict"
+  import { mkdtempSync, rmSync } from "node:fs"
+  import { tmpdir } from "node:os"
+  import { join } from "node:path"
+  import { PROVIDER_CATALOG } from "./src/providers/catalog.ts"
+  import { createDoubaoProvider, createTodayProvider } from "./src/providers/extended.ts"
+  import { TODAY, TODAY_INTL } from "./vendor/src/today-product.ts"
+  import { setCatalogCacheEnabledForTest } from "./vendor/src/model-catalog-cache.ts"
+  import { loadDoubaoBdmsSdk, verifyDoubaoBdmsSdkSource, signDoubaoBogus } from "./vendor/src/doubao-bdms.ts"
+
+  setCatalogCacheEnabledForTest(false)
+
+  const ids = new Map(PROVIDER_CATALOG.map((p) => [p.id, p]))
+  assert.equal(ids.get("doubao")?.defaultPort, 3921)
+  assert.equal(ids.get("today")?.defaultPort, 3922)
+  assert.equal(ids.get("todayintl")?.defaultPort, 3923)
+
+  verifyDoubaoBdmsSdkSource(loadDoubaoBdmsSdk())
+  const sig = await signDoubaoBogus()
+  assert.equal(typeof sig, "string")
+  assert.ok(sig.length > 0, "bdms a_bogus 签名不应为空")
+
+  const dir = mkdtempSync(join(tmpdir(), "dsh-gw-new3-"))
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async () => new Response(JSON.stringify({ code: 0, data: {} }), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  })
+  const doubao = await createDoubaoProvider(dir, "error")
+  const today = await createTodayProvider(TODAY, dir, "error")
+  const todayintl = await createTodayProvider(TODAY_INTL, dir, "error")
+  try {
+    assert.equal(doubao.capabilities.dailyCheckin, true)
+    assert.equal(doubao.capabilities.balance, true)
+    assert.equal(today.capabilities.dailyCheckin, false)
+    assert.equal(todayintl.capabilities.balance, true)
+
+    const noCookie = await doubao.submitLogin?.({ value: "invalid_cookie_without_eq" })
+    assert.equal(noCookie?.ok, false)
+    const noSid = await doubao.submitLogin?.({ value: "ttwid=abc123" })
+    assert.equal(noSid?.ok, false)
+
+    const ok1 = await doubao.submitLogin?.({ value: "cookie: sessionid=sid_test_001; ttwid=t1" })
+    assert.equal(ok1?.ok, true)
+    const st1 = await doubao.listAccounts()
+    assert.equal(st1.length, 1)
+
+    // 同一 sessionid 再导入应覆盖原卡而非新建第二张卡
+    const ok2 = await doubao.submitLogin?.({ value: "curl '\''https://www.doubao.com/api'\'' -H '\''cookie: sessionid=sid_test_001; ttwid=t2'\''" })
+    assert.equal(ok2?.ok, true)
+    const st2 = await doubao.listAccounts()
+    assert.equal(st2.length, 1)
+
+    const tl = await today.startLogin()
+    const til = await todayintl.startLogin()
+    assert.ok(tl.input?.placeholder.includes("todayai.cn"))
+    assert.ok(til.input?.placeholder.includes("today.ai"))
+    assert.equal((await today.submitLogin?.({ value: "" }))?.ok, false)
+    assert.equal((await todayintl.submitLogin?.({ value: "" }))?.ok, false)
+
+    assert.ok(Array.isArray(await doubao.listModelsWithState()))
+    assert.ok(Array.isArray(await today.listModelsWithState()))
+    assert.ok(Array.isArray(await todayintl.listModelsWithState()))
+  } finally {
+    globalThis.fetch = origFetch
+    await Promise.all([doubao.dispose(), today.dispose(), todayintl.dispose()])
+    rmSync(dir, { recursive: true, force: true })
+  }
+' && ok "豆包 / Today / TodayIntl 新渠道回归测试通过" || bad "豆包 / Today / TodayIntl 新渠道回归测试失败"
 
 echo
 if [ "$FAIL" -eq 0 ]; then echo "✅ 自检全通过"; else echo "❌ $FAIL 项失败"; fi

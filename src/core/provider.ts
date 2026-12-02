@@ -27,6 +27,16 @@ export interface ProviderCapabilities {
   multiAccount: boolean
   /** 是否支持静默续期。 */
   refresh: boolean
+  /** 是否支持一键状态/登录态检测。 */
+  check?: boolean
+}
+
+/** 账号最近健康状态（供 Web UI 直观展示可用性）。 */
+export interface AccountHealthView {
+  ok: boolean
+  statusText: string
+  detail?: string
+  checkedAt?: number
 }
 
 /** 账号视图（Web UI 展示用，不含令牌明文）。 */
@@ -39,6 +49,8 @@ export interface AccountView {
   refreshable: boolean
   /** 该账号被限流的模型 → 解禁时间戳。 */
   modelRateLimits?: Record<string, number>
+  /** 账号健康/登录态摘要（如后端有记录）。 */
+  health?: AccountHealthView
 }
 
 /** 一次登录尝试。 */
@@ -216,6 +228,9 @@ export interface Provider {
   /** 重测账号：对带限流标记的模型真实发一次最小请求，判断是否真的还受限。 */
   retest(accountId?: string): Promise<RetestResult>
 
+  /** 检测供应商连通性、代理与账号登录态（可选能力）。 */
+  checkHealth?(accountId?: string): Promise<ProviderCheckResult>
+
   // ─────────── 永久积分锁（仅 buddy 系支持）───────────
 
   /** 读取「锁定永久积分」开关状态（本地开关，同步）。 */
@@ -263,4 +278,20 @@ export interface RetestResult {
   clearedCount: number
   /** 仍受限的模型总数。 */
   stillLimitedCount: number
+}
+
+/** 供应商状态检测的单项结果。 */
+export interface ProviderCheckItem {
+  name: string
+  ok: boolean
+  detail: string
+  note?: boolean
+}
+
+/** 供应商状态检测报告。 */
+export interface ProviderCheckResult {
+  ok: boolean
+  checkedAt: number
+  summary: string
+  items: ProviderCheckItem[]
 }

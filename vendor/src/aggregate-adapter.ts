@@ -31,7 +31,7 @@ import type { Context } from '@deepseek-ai/cordis'
 // ⚠️ `contentHasImage` 是**值导入**（`auto-adapter.ts` 同款）：带图判定必须与宿主
 // capability 判据**同一函数**（它含 tool-result 递归），自己写一遍必然漂移。
 import { LlmAdapter, LlmError, ProviderRequestId, ReasoningEffortId, contentHasImage } from '@deepseek-ai/dsh-llm'
-import type { LlmErrorOptions } from '@deepseek-ai/dsh-llm'
+import type { LlmErrorOptions, LlmModelBadge } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
   LlmModelInfo,
@@ -1375,6 +1375,17 @@ export class AggregateAdapter extends LlmAdapter {
     // 永远不可见（**静默**）。它是 `x-api-key: sk-…` 的按量付费网关，
     // 与 MonkeyCode 两站的 oma_ 凭据/每日额度完全无关，只是同源上游。
     'baizhi',
+    // ⚠️ AgnesCode（两站，2026-11-19）：`channel: true` ⇒ 必须进本清单，否则
+    //    它的模型**永不进聚合、静默不可见**。
+    //    ⚠️⚠️ 本数组只是**第一道门**；决定候选表可见性的是
+    //    `aggregate-expiry.ts` 的 `WIRED_EXPIRY_PROVIDERS` —— 两站都已登记
+    //    （`agnescodeExpiry`：有余额即 `NEVER`、烧光即 `UNUSABLE`，因为订阅池
+    //    只给两个标量桶、没有任何逐笔日期）。
+    //    该陷阱（只改本数组、忘了那张表 ⇒ 候选层被静默剔掉）已复发 7 次。
+    'agnescode',
+    'agnescodeintl',
+    'today',
+    'todayintl',
     // officeace（2026-10-12）：华为 MaaS 云端直连渠道，`channel: true`
     // ⇒ 必须进聚合目录，否则它的模型**永不进聚合、静默不可见**。
     // ⚠️ 本数组**只是第一道门**（模型层归并）。真正决定「在不在候选表里」的是
@@ -1462,6 +1473,9 @@ export class AggregateAdapter extends LlmAdapter {
     //    （折算原语 `marvisExpiry`，属「有余额但不下发到期时间」那一类：
     //    有余额即 `NEVER`、烧光即 `UNUSABLE`）。
     'marvis',
+    // ⚠️ 豆包（doubao，2026-11-28）：已接入模型目录、余额与临期折算，三处同改
+    //    （本数组 + `WIRED_EXPIRY_PROVIDERS` + `createProviderExpiry()`）。
+    'doubao',
   ])
 
   /**
@@ -1537,10 +1551,13 @@ export class AggregateAdapter extends LlmAdapter {
        * 未命中就不声明（与「未知」同义，不猜）。
        */
       const contextWindow = this.cachedContextWindowOf(model.key)
+      // ★ issue #100：倍率走 `badge`，`name` 只承担模型身份（维护者拍板的那一条）。
+      const badge = this.pickerBadgeOf(model)
       const entry: LlmModelInfo & { contextWindow?: number } = {
         provider,
         id: model.key,
-        name: this.pickerNameOf(model),
+        name: this.nameOf(model),
+        ...(badge === undefined ? {} : { badge }),
         inputModalities: ['text', 'image'],
         ...contextWindow === undefined ? {} : { contextWindow },
       }
@@ -1703,7 +1720,7 @@ export class AggregateAdapter extends LlmAdapter {
   listAllModels(): readonly { id: string; name: string }[] {
     return [
       { id: AGGREGATE_AUTO_MODEL, name: this.autoModelInfo().name },
-      ...this.catalog.map((model) => ({ id: model.key, name: this.pickerNameOf(model) })),
+      ...this.catalog.map((model) => ({ id: model.key, name: this.nameOf(model) })),
     ]
   }
 
@@ -1844,7 +1861,24 @@ export class AggregateAdapter extends LlmAdapter {
    * ⚠️ 只用于 `listModels` / `listAllModels`（选择器与设置页「显示列表」）。
    * **不得**用于 `resolveModel` / `describeCatalog` —— 见 {@link nameOf} 的注释。
    */
-  private pickerNameOf(model: VirtualModel): string {
+  /**
+   * 虚拟模型在选择器里的**倍率徽标**（issue #100，维护者拍板的那一条）。
+   *
+   * ## 为什么倍率从 `name` 挪到 `badge`
+   *
+   * 原实现把倍率拼进展示名（`GLM-5.3 · 最低 x0.045`），维护者在 issue #100 里
+   * 逐字写「**这是本提案里最该做的一条**」：模型名应当只承担**身份**，倍率是
+   * 另一维信息 —— 拼在一起既让名字不可选（用户搜不到纯模型名），又让同一模型
+   * 在不同渠道组合下改名。
+   *
+   * ⚠️ 但**不能**直接把倍率丢掉（维护者同句：「去掉之后要另开一条通路显示倍率，
+   * 否则是信息丢失」）⇒ 走宿主 `LlmModelInfo.badge`（`dsh-llm` 0.2.2 起的通道，
+   * 本仓 `agnescode-product.ts` 也记过「选择器只有 description / badge 两条通道」）。
+   *
+   * ⚠️ 措辞**必须带「最低」**：见下面 `best` 的判据注释 —— 它是**下界**，
+   * 不是「本次就用这个价」。这条语义原本锁在用例里，现在锁在 badge 上。
+   */
+  private pickerBadgeOf(model: VirtualModel): LlmModelBadge | undefined {
     // ⚠️ 降级集合**算一次**（`rejectedFor` 含 D4 的 id 漂移降级，逐候选重算纯属浪费）。
     const rejected = this.rejectedFor(model)
     const prices = model.candidates
@@ -1854,18 +1888,19 @@ export class AggregateAdapter extends LlmAdapter {
       //    未接入候选**真的会参与**（赋 `NEVER`），它的价格该算进去。
       //
       // ⚠️ 若这里保留「已接入」判据：用户手工打开一个更便宜的未接入候选后，选择器里的
-      //    「· 最低 x0.03」会**说谎** —— 正是本方法头警告的那类误导。
+      //    「最低 x0.03」会**说谎** —— 正是本方法头警告的那类误导。
       //
       // ⚠️ `gateOf` 是同步、零网络的（只读注入的三张表）⇒ 本方法「同步 + 零网络」的
       //    契约不变（`listModels` / `listAllModels` 的渲染路径不能打网络）。
       .filter((candidate) => this.gateOf(model.key, candidate.provider, candidate.realId, rejected) === 'allowed')
       .map((candidate) => candidate.price)
       .filter((price) => Number.isFinite(price))
-    if (prices.length === 0) return model.name
+    if (prices.length === 0) return undefined
     const best = Math.min(...prices)
     // ⚠️ 「最低」二字不可省：见方法头那段实测 —— 省掉会让用户以为本次就用这个价。
-    return `${model.name} · 最低 ${best === 0 ? '免费' : `x${best}`}`
+    return { text: `最低 ${best === 0 ? '免费' : `x${best}`}`, tone: 'neutral' }
   }
+
 
   /**
    * 解析一个虚拟模型 —— **目录已有就用它；目录为空时立刻回保守元数据、绝不等待**。
@@ -2888,6 +2923,7 @@ export class AggregateAdapter extends LlmAdapter {
         const target = targets[index]!
         // 该候选是否已经产出过内容（决定失败时能否安全切换，见上方长注释）。
         let emitted = false
+        let pendingUsage: Extract<StreamChunk, { type: 'usage' }> | undefined
         /**
          * 本候选「已产出可见内容 ⇒ 待定记录」的渠道（`undefined` = 没产出过内容）。
          *
@@ -3048,8 +3084,16 @@ export class AggregateAdapter extends LlmAdapter {
             if (chunk.type === 'block-start') {
               openedBlocks.set(chunk.index, chunk.blockType)
             }
+            if (!emitted && chunk.type === 'usage') {
+              pendingUsage = chunk
+              continue
+            }
             if (isVisibleContent(chunk)) {
               emitted = true
+              if (pendingUsage !== undefined) {
+                yield pendingUsage
+                pendingUsage = undefined
+              }
               // ⚠️ **先记「待定」渠道，不立刻写进 Map**（真实缺陷，对抗审计实测证伪）。
               //
               // 规格 §6.3 P3 的原文是「**只在成功时写** —— 写失败候选会让徽标指向一个
@@ -3063,6 +3107,7 @@ export class AggregateAdapter extends LlmAdapter {
             }
             yield chunk
           }
+          if (pendingUsage !== undefined) yield pendingUsage
           // ⚠️ 走到这里 = 该候选的流**正常结束**（没有抛错、没有失败帧）⇒ 提交「实际选中」。
           if (pendingProvider !== undefined) {
             // ⚠️ 是**实际发往**的 `target.provider`，不是候选序第一个（带图改道时可能不同）。

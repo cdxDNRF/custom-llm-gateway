@@ -96,6 +96,9 @@ export const PROVIDER_CATALOG: ProviderCatalogEntry[] = [
   //    ⇒ 三者额度池互不相同；vertex 的模型表也最宽（含 gemini-4-argon/carbon）
   { id: 'vertex',     displayName: 'Vertex AI (GCP)',       defaultPort: 3919, defaultEnabled: false, note: '粘贴 GCP Service Account JSON；走 OpenAI 兼容端点；含 gemini-4-argon；需 Clash 代理' },
   { id: 'geminiweb',  displayName: 'Gemini Web',            defaultPort: 3920, defaultEnabled: false, note: '粘贴 gemini.google.com Cookie 使用网页版 Pro/Ultra 额度；自动管理本地 Go 后端（需代理）' },
+  { id: 'doubao',     displayName: '豆包 (Doubao)',          defaultPort: 3921, defaultEnabled: false, note: '粘贴 www.doubao.com Cookie（或 Copy as cURL）登录；支持每日签到、余额查询与 14 个网页模型' },
+  { id: 'today',      displayName: 'Today (国内版)',         defaultPort: 3922, defaultEnabled: false, note: '粘贴 todayai.cn Cookie 登录；支持模型目录与剩余套餐百分比查询' },
+  { id: 'todayintl',  displayName: 'Today (国际版)',         defaultPort: 3923, defaultEnabled: false, note: '粘贴 today.ai Cookie 登录；独立账号池与模型配额，需代理时走系统网络' },
 ]
 
 export function catalogEntry(id: string): ProviderCatalogEntry | undefined {

@@ -56,20 +56,9 @@ export const MARVIS_BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
   + 'AppleWebKit/537.36 (KHTML, like Gecko) Marvis/1.60.3300.408 '
   + 'Chrome/152.0.7977.130 Electron/44.7.0 Safari/537.36'
 
-/**
- * QQ 互联 appid / 微信开放平台 appid。
- *
- * ⚠️⚠️ **必须是空字符串，真值走环境变量**（2026-11-15 安全事故后强制）。
- *
- * 上游 `marvis.ts` 硬编码了这两个 appid，同步会原样带回来。它们虽是
- * **开放平台的公开标识**（不是 secret），但 GitHub Push Protection 仍判定为
- * 敏感凭据并对**整个仓库发出告警**（实际收到 "Secrets detected" 邮件）。
- *
- * 故与 `gemini-oauth.ts` 同一处理：源码留空，真值用**环境变量**注入
- * （`MARVIS_QQ_APP_ID` / `MARVIS_WX_APP_ID`）。未设置时为空串，
- * marvis 登录会报「缺少 appid」而不是静默用错误值。
- */
+/** QQ 互联 appid。 */
 export const MARVIS_QQ_APP_ID = (process.env.MARVIS_QQ_APP_ID ?? '').trim()
+/** 微信开放平台 appid。 */
 export const MARVIS_WX_APP_ID = (process.env.MARVIS_WX_APP_ID ?? '').trim()
 
 /**

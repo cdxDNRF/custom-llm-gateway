@@ -152,8 +152,41 @@ export const ZCODE_MARKETING_ACTION_URL = `${ZCODE_ORIGIN}/api/v1/marketing/touc
  *   ⇒ 1024 那期（2026-10-23）在 `3.16.3` 能拿到；1103 这期（ZCODE GLOBAL BUILD）
  *   把门槛抬到了 `3.17.1` —— 服务端是**按活动**下发门控的，定值必然腐坏。
  *   **下期若再抬，这里要重新二分**（别当成一次性结论）。
+ *
+ * ⚠⚠ **1120 期（ZCODE WEEKEND BUILD，5 亿 token / GLM-5.3-Flash）又抬了一次**（2026-11-20
+ *  真机只读实测，`scripts/probe-zcode-weekend*.mjs`；4 个真实账号逐一验证，结果完全一致）：
+ *
+ *  | `X-ZCode-App-Version` | `GET /marketing/touch` 的 `data.deliveries` |
+ *  |---|---|
+ *  | `3.14.3` / … / `3.17.1` / `3.17.2` / `3.18.0` / `3.18.1` | **`[]`（空）** |
+ *  | **`3.18.2`** 及以上 | `[{campaign_id:"2101141259813175296", … plan_id:"zcode-v3-start-plan-wk-1120", grant_units:500000000 …}]` ★ |
+ *
+ *  ⇒ 门槛**精确为 `3.18.2`**（`3.18.1` 空、`3.18.2` 即有，补丁级二分）。
+ *
+ * ## ⚠⚠⚠ 2026-11-27：门槛**又抬了** —— 现在的主版本是 `4`（第三次同型复发）
+ *
+ * ZCode 客户端更新到 **`4.0.0.10870`**（PE `FileVersion` 实测），用户反馈
+ * 「领不到赠送的周末额度」。用**真实凭据**逐版本二分 `GET /api/v1/marketing/touch`：
+ *
+ * | `X-ZCode-App-Version` | `data.deliveries` |
+ * |---|---|
+ * | `3.18.2` / `3.18.3` / `3.19.0` | **0**（与「今天没活动」同形，零报错）|
+ * | **`4.0`** / **`4.0.0`** / `4.0.1` / `4.1.0` / `5.0.0` | **1**（`claim_zcode_plan`, `plan_id: zcode-v…`）|
+ * | **`4.0.0.10870`**（客户端自己的 PE 版本）| **0** ⚠️ |
+ *
+ * ⇒ 两条结论：
+ * 1. **门槛 = 主版本 `>= 4`**（`4.0` 即可，`3.19.0` 仍空）；
+ * 2. ⚠️ **四段版本号被判无效** —— 连客户端自己的 `4.0.0.10870` 都拿到 `0`。
+ *    ⇒ **必须发三段 semver**（`4.0.0`），**不要照抄 PE 的 `FileVersion`**。
+ *
+ * 这是**第三次**同型复发（1024 期 → 1103 期 `3.17.1` → 本次 `3.18.2` ⇒ `4.0.0`）。
+ * ⚠️ 活动形态（`claim_zcode_plan` + `claim` 端点）**始终未变**，变的**只有版本门槛**。
+ *  用户报障「zcode 的周末 5 亿又领不了」的根因就是这里还停在 `3.17.1`
+ *  ⇒ 投放读到空数组（与「今天没活动」同形，零报错）。
+ *  ⚠ 与 1024/1103 期同规律：活动形态（`claim_zcode_plan` 按钮 + `claim` 端点）**未变**，
+ *  变的只有**版本门槛**；`claim` 端点同抬（沿用「两端点同抬」的实测规律）。
  */
-export const ZCODE_VERSION_GATED_MIN_APP_VERSION = '3.17.1'
+export const ZCODE_VERSION_GATED_MIN_APP_VERSION = '4.0.0'
 
 /**
  * **推理路径**的版本下限（与营销/领取的逐期门控**分开**）。
@@ -185,7 +218,7 @@ export const ZCODE_VERSION_GATED_MIN_APP_VERSION = '3.17.1'
  * ⚠ 改本常量**必须同改** `zcode-identity.ts` 的 `OFFICIAL_CLI_PREFIX` /
  * `OFFICIAL_STABLE_SECTIONS`，反之亦然 —— 改一处漏一处就是**全量用户 3012**。
  */
-export const ZCODE_INFERENCE_MIN_APP_VERSION = '3.17.1'
+export const ZCODE_INFERENCE_MIN_APP_VERSION = '4.0.0'
 
 /**
  * 合法的客户端版本号形态（`major.minor.patch`，纯数字、**无前导零**）。

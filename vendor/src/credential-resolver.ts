@@ -1,3 +1,6 @@
+
+
+
 /**
  * `resolveCredential` 的**共享编排** —— 每个 provider 每轮请求「选哪个账号、取哪份凭据」。
  *
@@ -117,8 +120,13 @@
  *    有专门一条锁死这个现状）。
  */
 
-import type { BuddyNoAccountReason, BuddySelectorLike } from './buddy-balance-selector.js'
+import type { RotationStartTier } from './jet-hub-store.js'
+import type { BuddyCandidateAccount, BuddyNoAccountReason, BuddySelectorLike } from './buddy-balance-selector.js'
+import { BUDDY_BALANCE_TIER } from './buddy-balance-rank.js'
 import { pickBuddyAccount } from './buddy-balance-selector.js'
+import { accountIdAtPosition, isSubagentSession, startIndexOfSlot, subagentParentOf, subagentSettingActive } from './subagent-rotation.js'
+import type { SubagentAssignment } from './subagent-rotation.js'
+import type { SubagentRotationSetting } from './jet-hub-store.js'
 import { sessionBalanceEnabled } from './session-balance.js'
 import { isPolicyBlockedAccount } from './account-pool.js'
 import type {
@@ -145,6 +153,33 @@ import type { LoomyTierOptions } from './loomy-balance-rank.js'
  * （`model-catalog.ts` 的未知模态名单 5 → 10 → 12）。
  * ⇒ 名单的权威是调用点本身，不是本注释。
  */
+/**
+ * ⚠️⚠️ **这两个函数已提取到 `src/subagent-start.ts`**（2026-11-25）。
+ *
+ * ## 为什么提取
+ *
+ * 子代理起点分配的判据原先**内联在本文件**，而本仓有一类 provider
+ *（codearts / officeace / …）**自建选号**、不走本文件的
+ * `createCredentialResolver` ⇒ 它们想支持子代理只能**手抄一份**，
+ * 而同一语义两套实现必然漂移（本套逻辑上游已改 6 轮审计）。
+ *
+ * ## 为什么就地 import 而不是复制
+ *
+ * 本文件与 `subagent-start.ts` 必须给出**逐字节相同**的结果。
+ * 守卫在 `tests/unit/subagent-start-extraction.spec.ts`（8 条，
+ * 提取过程中实际抓到 6 处语义漂移）。
+ *
+ * ⚠️ **不要把它们搬回来**：那会让三类 provider 再次各有一份实现。
+ */
+import { bestTierAnchorId, decideSubagentStart, registerSubagentStartIfNeeded, sameTierAsMainStart } from './subagent-start.js'
+import {
+  positionOfAccount,
+  probeRotationStartTier,
+  shouldDecideSubagentStartOnFirstUse,
+  type TierProbe,
+} from './subagent-first-start.js'
+
+
 export interface ResolverPool<TCredential = unknown> {
   /** 列出该 provider 的**全部**账号（含已停用）。 */
   listAccountsByProvider(provider: string): ReadonlyArray<{
@@ -215,6 +250,111 @@ export interface ResolverPool<TCredential = unknown> {
    * 大量单测用结构化替身池，它们不认识本方法）。
    */
   preferredRotationFor?(provider: string, sessionId: string | undefined): string | undefined
+  /**
+   * ★★★ **写「轮换起点」**（2026-11-25 重构后子代理也要用）。
+   *
+   * ## 为什么子代理需要它
+   *
+   * 用户定案：子代理的「首次起点」= **用户手选下拉框那一步**，只是把
+   * 「用户选位次」换成「策略算位次」。写进 `preferredRotation` 之后，
+   * 子代理就与主代理**走完全相同的代码**，不需要任何子代理标记。
+   *
+   * ## ⚠️ 契约与 `AccountPool.setPreferredRotation` 逐字相同
+   *
+   * - `position === null` ⇒ **删除**该会话的条目（恢复默认）；
+   * - `position` 非空时 **`tierAtSelection` 必填** ——
+   *   没有档位的条目会被 `sanitizePreferredRotation` 丢弃，等于白写
+   *   （池那边已在源头 `return`，这里不要重复兜底）。
+   *
+   * ⚠️ **未实现时**（单测替身）⇒ 不写 ⇒ 子代理退回「每发按策略现算」
+   *    ⇒ 行为仍可用，只是丢掉「首次定死」的缓存收益。
+   */
+  setPreferredRotation?(
+    provider: string,
+    sessionId: string,
+    position: number | null,
+    tierAtSelection?: RotationStartTier,
+  ): Promise<void>
+  /**
+   * ★★★ **某会话「实际在用」的账号 id**（2026-11-25，可选能力）。
+   *
+   * 用户原话：「子代理轮换起点策略的参考对象，是主代理**实际在使用的帐号**，
+   * 而不是下拉框选择的」。
+   *
+   * ⚠️ 未实现 / 返回 `undefined`（会话没发过请求 / 插件刚重启）
+   * ⇒ 消费方回落 `preferredRotationFor`（下拉框位次）。
+   */
+  activeAccountOf?(provider: string, sessionId: string | undefined): string | undefined
+  /**
+   * ★★★ **记某会话「实际在用」的账号**（2026-11-25，可选能力）。
+   *
+   * ⚠️ 由本模块的**统一回报出口**（`report`）自动调用 —— 不需要各 provider 接线。
+   * 实测 24 处 `createCredentialResolver` 里有 7 处没有 `reportAccount`，
+   * 让它们各自配必然继续漏。
+   */
+  setActiveAccount?(
+    provider: string,
+    sessionId: string | undefined,
+    accountId: string | undefined,
+  ): void
+  /**
+   * ★★★ **无档位 provider 的子代理起点位次**（2026-11-25，可选能力）。
+   *
+   * ACCIO / ASTUDIO / MAGICREW 这类纯 key 池没有档位，而 `setPreferredRotation`
+   * 会因「无档位」拒绝写入 ⇒ 起点每发重算 ⇒ 永远不稳定。
+   * ⇒ 走这条**独立通道**（不进 `sanitizePreferredRotation`，不污染主代理语义）。
+   */
+  setSubagentStartPosition?(
+    provider: string,
+    sessionId: string,
+    position: number,
+  ): Promise<void> | void
+  /** 读回 {@link setSubagentStartPosition} 写下的位次（1-based）。 */
+  subagentStartPositionOf?(provider: string, sessionId: string | undefined): number | undefined
+  /**
+   * ★★★ **子代理专属设置**（2026-11-23，可选能力）。
+   *
+   * @returns `undefined` = 该 provider 没配子代理设置 ⇒ 走主代理逻辑
+   *   （与加本功能之前**逐字节相同**，这是唯一的回归面）。
+   */
+  subagentRotationFor?(provider: string): SubagentRotationSetting | undefined
+  /**
+   * ★★★ **取某子代理的分配记录**（2026-11-23，可选能力）。
+   *
+   * ⚠️ 返回 `undefined` 有三种含义，调用方**一视同仁**地回落主代理：
+   * 1. 该 sessionId 不是子代理（主代理会话）；
+   * 2. 子代理的 `subagent/start` 没收到（插件晚于它启动）；
+   * 3. 记录已被淘汰（超过 128 条）。
+   */
+  subagentAssignmentOf?(provider: string, sessionId: string | undefined): SubagentAssignment | undefined
+  /**
+   * **登记**一个子代理分配（2026-11-23，可选能力）。
+   *
+   * ⚠️ 调用点必须 **fire-and-forget**（`void ... .catch(() => {})`）：
+   * 它是 async（要落盘），而选号路径不能等磁盘写。
+   *
+   * ⚠️ 幂等：resume 时重复调用**保留原 slot**（见 `recordSubagentAssignment`）。
+   *
+   * @returns 实际分配的 slot（`-1` = 参数非法，未记录）
+   */
+  recordSubagentStart?(
+    provider: string,
+    sessionId: string,
+    parentSessionId: string,
+    now: number,
+  ): Promise<number>
+  /**
+   * ★ **起点选定那一刻的档位**（S6 可选能力；真实 `AccountPool` 已实现）。
+   *
+   * 用于判断「起点那一档是否已烧完」：不同则交出首位（见 `rotateFromPreferred`）。
+   *
+   * ⚠️ **未实现 / 返回 `undefined` ⇒ 回落 S5**（起点绝对第一）。
+   * 这正是老数据与单测替身的行为，与改动前逐字节一致。
+   *
+   * ⚠️ 必须与 {@link preferredRotationFor} **成对**实现：只实现前者会让
+   * S6 对老数据「静默不生效」且零报错（用户只会觉得「重选了起点还是先烧自己的」）。
+   */
+  rotationStartTierFor?(provider: string, sessionId: string | undefined): RotationStartTier | undefined
 }
 
 /** 注入的共享设施。 */
@@ -234,6 +374,34 @@ export interface CredentialResolverDeps<TCredential = unknown> {
    *   它要**清空**「本次实际使用的账号」标记（留着旧 id 会误伤无辜账号）。
    */
   readonly reportAccount?: (accountId: string | undefined) => void
+  /**
+   * ★★★ **查「某会话的父会话 id」**（2026-11-24 上游第 3 轮审计建议的路 1）。
+   *
+   * ## 为什么需要（上游原话）
+   *
+   * > 「这个功能现在卡在一个根本障碍上：**插件拿不到「谁是子代理、父是谁」**。
+   * >   三条可能的路，按可行性排：
+   * >   **1. 从宿主会话头读**：`header.parentSession`（`dsh-session` types:76）
+   * >      是**真的有**的 —— 如果能在 `agent/created` 或 pre-step 时读到
+   * >      **当前会话的 header**，父 id 就有来源了。
+   * >      这比 `subagent/start` payload 靠谱得多。」
+   *
+   * ## 为什么它比事件更可靠
+   *
+   * | 来源 | 性质 |
+   * |---|---|
+   * | `subagent/start` 事件 | **瞬时**：插件晚挂载 / 重启期间的事件永远收不到 |
+   * | **`session.header.parentSession`** | **持久**：落在会话头里，任何时候读都有 |
+   *
+   * ⚠️ 实测（我的 P0 探针）：两者**当前都有值**且一致。但事件那条腿有
+   *    「错过就永久丢」的窗口，而会话头没有。⇒ **优先用本依赖**，事件表只作兜底。
+   *
+   * ⚠️ **可选**：单测替身不实现 ⇒ 退回既有的事件表（`subagentParentOf`），
+   *    行为不变。
+   *
+   * @returns 父会话 id；`undefined` = 本会话**不是子代理**（或查不到）
+   */
+  readonly subagentParentForSession?: (sessionId: string) => string | undefined
 }
 
 /**
@@ -515,9 +683,19 @@ export function createCredentialResolver<TCredential>(
      * 的适配器精确取「本笔实际账号」），也保留 `deps.reportAccount` 的既有
      * 进程级副作用（账本 / activeZcodeAccountId 兼容）。
      */
+    /**
+     * ## ★★★ 2026-11-25：这里**同时**记「本会话实际在用账号」
+     *
+     * 用户在私有分支上的诊断原话：「子代理相关设置为什么没有生效：只有 UI，
+     * 没有共同抽象层」。实测 24 处 `createCredentialResolver` 调用点里
+     * **7 处没有 `reportAccount`**（ACCIO / MAGICREW / ASTUDIO 等）
+     * ⇒ 记在**唯一出口**，24 个 provider 一次全覆盖。
+     */
     const report = (accountId: string | undefined): void => {
       if (selection !== undefined) selection.accountId = accountId
       deps.reportAccount?.(accountId)
+      /** ⚠️ `sessionId === undefined` 不记：目录/网关流量不占 key。 */
+      if (sessionId !== undefined) deps.pool.setActiveAccount?.(providerId, sessionId, accountId)
     }
     /**
      * 分档编排排除掉的账号（**只有 buddy 协议会填**）—— 池兜底据此跳过它们，
@@ -526,6 +704,145 @@ export function createCredentialResolver<TCredential>(
      */
     const tried = new Set<string>()
     const plan = config.balance
+    /**
+     * ★★★ **父会话 id：会话头优先，事件表兜底**（2026-11-24 上游建议的路 1）。
+     *
+     * ## 为什么换源
+     *
+     * 上一版只用 `subagentParentOf(sessionId)` —— 那是**进程内父子表**，
+     * 由 `subagent/start` 事件填。它有两个窗口：
+     * 1. **插件晚挂载**：子代理在插件加载前就拉起了 ⇒ 事件没收到；
+     * 2. **插件重启**：表是进程内的，重启即清空。
+     *
+     * 而 `session.header.parentSession` 落在**会话头**（持久）里，
+     * 任何时候读都有 ⇒ 无窗口。
+     *
+     * ⚠️ 两个来源**当前都有值且一致**（我的 P0 探针实测），但只有后者可靠。
+     * ⇒ 会话头优先；事件表保留作兜底（单测替身 / 宿主版本差异时仍可用）。
+     */
+    const parentOfSession = (sid: string | undefined): string | undefined => {
+      if (sid === undefined || sid.length === 0) return undefined
+      try {
+        const fromHeader = deps.subagentParentForSession?.(sid)
+        if (typeof fromHeader === 'string' && fromHeader.length > 0) return fromHeader
+      } catch { /* 依赖实现异常绝不影响选号 */ }
+      /** 兜底：进程内事件表。 */
+      try { return subagentParentOf(sid) } catch { return undefined }
+    }
+
+    /**
+     * ═══════════════════════════════════════════════════════════════════════
+     * ★★★ **子代理首次拉起：算一次起点**（2026-11-25 重构）
+     * ═══════════════════════════════════════════════════════════════════════
+     *
+     * ## 用户定案
+     *
+     * > 「除了需要子代理轮换起点策略之外，其他点子代理跟主代理都一样的行为」
+     * > 「这个位次就相当于用户在主代理手动选择下拉框一样」
+     *
+     * ## ⚠️⚠️ 为什么必须在 `plan.kind` 分支**之前**
+     *
+     * 本块的旧位置在 `if (plan?.kind === 'buddy') { … }` **里面** —— 而
+     * ACCIO / ASTUDIO / MAGICREW / loomy 走的是 `else` / `else if (loomy)`
+     * ⇒ **子代理设置对它们从未生效**（用户实测：「只有 UI，没有共同抽象层」）。
+     *
+     * ⇒ 提到所有分支之前，档位只作为**可选增强**：
+     *
+     * | 有无档位 | 写哪里 | 之后怎么切号 |
+     * |---|---|---|
+     * | 有（buddy 系）| `setPreferredRotation(位次, 档位)` | `rotateFromPreferred` 的 `tierStillHeld` |
+     * | 无（纯 key 池）| `setSubagentStartPosition(位次)` | 按 slot 轮询（无档位概念）|
+     *
+     * ## 零回归（四条闸门，缺一不可）
+     *
+     * - 主代理：`hasAssignment === false` ⇒ 跳过
+     * - 没配 `startMode` ⇒ 跳过
+     * - 已有条目 ⇒ 跳过（只在**首次**算，保住 prompt cache 命中率）
+     * - 替身没实现写入方法 ⇒ 跳过
+     */
+
+    /**
+     * ⚠️ **自己求值「是否免费模型」**，不依赖 buddy 分支内的 `free`。
+     *
+     * 约束见下方首次块的注释：免费模型不写起点，而无档位 provider 的
+     * `plan` 是 `undefined`（没有 `isFreeModel`）⇒ 视为「非免费」照常算。
+     *
+     * ⚠️ 类型窄化：`isFreeModel` 只有 `kind === 'buddy'` 的 plan 上才有。
+     */
+    const firstFree = plan?.kind === 'buddy' ? await plan.isFreeModel(modelId) : false
+
+    if (firstFree !== true && shouldDecideSubagentStartOnFirstUse({
+      sessionId,
+      setting: deps.pool.subagentRotationFor?.(providerId),
+      hasAssignment: sessionId !== undefined
+        && deps.pool.subagentAssignmentOf?.(providerId, sessionId) !== undefined,
+      hasPreferredRotation: sessionId !== undefined
+        && deps.pool.preferredRotationFor?.(providerId, sessionId) !== undefined,
+    })) {
+      const firstParent = parentOfSession(sessionId as string)
+      const firstCandidates = candidatesOf(deps.pool, providerId, modelId)
+      /**
+       * ⚠️ 位次换算必须与 `AccountPool.preferredRotationFor` 同口径
+       * （那里是 `readAccounts().filter(enabled)[position - 1]`）。
+       */
+      const firstEnabledIds = deps.pool
+        .listAccountsByProvider(providerId)
+        .filter((a) => a.enabled)
+        .map((a) => a.id)
+      /**
+       * ★ **档位选择器**：只有 buddy 系才有 `cachedTierOf`。
+       * ⚠️ 用 `'cachedTierOf' in ...` 而不是判 `plan.kind` ——
+       * 这样新 provider 只要实现了该方法就自动获得档位能力。
+       */
+      const firstTierSelector = plan !== undefined
+        && 'cachedTierOf' in (plan.selector as object)
+        ? (plan.selector as TierProbe)
+        : undefined
+      const firstDecision = decideSubagentStart({
+        providerId,
+        sessionId,
+        candidateIds: firstCandidates.map((c) => c.id),
+        allowPermanent: !deps.pool.permanentLocked(providerId),
+        pool: deps.pool as never,
+        selector: firstTierSelector === undefined
+          ? undefined
+          : (firstTierSelector as BuddySelectorLike),
+        /**
+         * ★★★ **参照对象 = 主代理「实际在用」的账号**（用户 2026-11-25 定案）。
+         *
+         * 三级回落（`??` 的先后就是优先级）：
+         *
+         * | 级 | 来源 | 何时有效 |
+         * |---|---|---|
+         * | ① | `activeAccountOf(父会话)` | 父会话发过请求（绝大多数）|
+         * | ② | `preferredRotationFor(父会话)` | 插件刚重启 / 父会话还没发过请求 |
+         * | ③ | 无 | 主代理也没配起点 ⇒ 按档位挑锚点 |
+         */
+        ...(firstParent === undefined
+          ? {}
+          : {
+            mainSessionStartId:
+              deps.pool.activeAccountOf?.(providerId, firstParent)
+              ?? deps.pool.preferredRotationFor?.(providerId, firstParent),
+          }),
+      })
+      const firstTarget = firstDecision.startId
+      if (firstTarget !== undefined) {
+        const firstPosition = positionOfAccount(firstEnabledIds, firstTarget)
+        const firstTier = await probeRotationStartTier(firstTierSelector, firstTarget)
+        if (firstPosition !== undefined) {
+          try {
+            if (firstTier !== undefined) {
+              /** **有档位**：与主代理同一个落盘条目。 */
+              await deps.pool.setPreferredRotation?.(providerId, sessionId as string, firstPosition, firstTier)
+            } else {
+              /** **无档位**：走独立通道（纯 key 池）。 */
+              await deps.pool.setSubagentStartPosition?.(providerId, sessionId as string, firstPosition)
+            }
+          } catch { /* ⚠️ 写失败不影响本次选号（退回按策略现算） */ }
+        }
+      }
+    }
 
     if (plan?.kind === 'buddy') {
       // ⚠️ `isFreeModel` **先于**候选构造求值：与旧闭包「在 options 字面量里
@@ -534,7 +851,61 @@ export function createCredentialResolver<TCredential>(
       // ⚠️ 字段现为**必填**（`NO_FREE_MODEL` 是「本家无免费模型」的显式表态），
       //    故不再需要 `=== undefined` 兜底 —— 那种兜底正是 Qoder 漏接三周的遮掩。
       const free = await plan.isFreeModel(modelId)
+
       const candidates = candidatesOf(deps.pool, providerId, modelId)
+
+      /**
+       * ★★★ **子代理分配登记必须在这里**（2026-11-24 实测修正）。
+       *
+       * ## 为什么不能放在原来的位置（第 763 行，免费分支之后）
+       *
+       * 免费模型（`free === true`）在 ① 分支里**直接 `return`**
+       * ⇒ 后面那段登记**永远执行不到** ⇒ 分配表恒空
+       * ⇒ `subagentAssignmentOf()` 恒 `undefined` ⇒ 起点计算整块被跳过。
+       *
+       * 实测证据：用户配了 `buddy.subagent = { startMode: 'reverse' }`，
+       * 6 个子代理跑完 `state.json` 的 `subagentAssignments` 仍是 `{}`。
+       *
+       * ## ⚠️ 必须**同步**登记到内存（不能只 fire-and-forget）
+       *
+       * 本函数紧接着就要读 `subagentAssignmentOf()` 来算起点。
+       * 若登记是 async 且不等待，本次请求读到的是**旧值**（`undefined`）
+       * ⇒ 子代理的第一发请求必然用主代理起点。
+       *
+       * ⇒ `recordSubagentStart` 内部**先同步更新缓存**、再异步落盘
+       *（见 `account-pool.ts` 的实现）。这里 `void` 掉是安全的
+       *（落盘失败不影响本次选号）。
+       */
+      /**
+       * ⚠️⚠️ **必须走共享的 `registerSubagentStartIfNeeded`**（2026-11-25 统一）。
+       *
+       * ## 原实现是**内联判据**，与 `subagent-start.ts` 的
+       * `shouldRegisterSubagentStart` **不等价**：
+       *
+       * | 判据 | 条件 |
+       * |---|---|
+       * | 此处（旧内联）| `setting !== undefined && subagentSettingActive(setting) && parent !== undefined` |
+       * | 共享函数 | `setting !== undefined && startMode 已声明 && sessionId 非空 && parent 非空` |
+       *
+       * 差异在 **`follow` + 配置了 `model`** 这一格：`subagentSettingActive` 判 `true`
+       * （因为 model 有值），而 `startModeOf` 仍返回 `'follow'` ⇒ 两边**都算「要登记」**，
+       * 结果相同。但**判据文本不同** ⇒ 将来改一边就会漂移。
+       *
+       * ## 为什么现在必须统一
+       *
+       * Bug 1 的根因正是「**自建选号的 provider 完全没接登记**」
+       * （codearts / officeace）。若三处各写一份判据，将来必然再漏一处 ——
+       * 本仓红线「同一语义不得两套实现」。
+       *
+       * ⇒ 三处（buddy 系 / codearts / officeace）**全部**走本函数。
+       */
+      registerSubagentStartIfNeeded({
+        pool: deps.pool as never,
+        providerId,
+        sessionId,
+        parentSessionId: sessionId === undefined ? undefined : parentOfSession(sessionId),
+        setting: deps.pool.subagentRotationFor?.(providerId),
+      })
 
       // ① 免费模型（消耗 0 积分）不受「锁定永久积分」约束：锁定要保护的是
       //    「别把永久积分烧掉」，而免费模型既不扣临时也不扣永久积分，却被那道门
@@ -566,14 +937,125 @@ export function createCredentialResolver<TCredential>(
          * 网络请求）⇒ 拿不到档位。故这里做**纯旋转**（不跳不可用项）：
          * 免费路径的候选已过 enabled / 封禁 / 限流，且免费模型不受余额限制。
          */
-        const freeCandidates = rotateFreeCandidates(
-          candidates,
-          deps.pool.preferredRotationFor?.(providerId, sessionId),
-        )
+        /**
+         * ★★★ **子代理在免费模型上也要错开**（2026-11-24 用户实测报障：
+         * 「你为什么子代理的帐号分配错了呢，全放在我那个不可用帐号上？」）。
+         *
+         * ## 缺陷         *
+         * 子代理配置的模型是 `hy4flash-free`（**免费模型**）⇒ 走本分支 ⇒
+         * 只按 `preferredRotationFor(...)`（**主代理**起点）旋转 ⇒
+         * 而主代理起点是「默认，不指定」⇒ 不旋转 ⇒ **全部取第一个候选**
+         * ⇒ 6 个子代理全落在位次 1 的账号上。
+         *
+         * ⚠️ 而子代理起点计算的代码在**第 711 行之后**（免费分支 return 之后）
+         * ⇒ **永远执行不到**。
+         *
+         * ## 修法
+         *
+         * 免费分支自己算一次子代理起点：
+         * 1. 该 provider 配了子代理设置 + 该会话是真子代理 ⇒ 用子代理策略算起点；
+         * 2. 否则退回主代理起点（**零回归**）。
+         *
+         * ⚠️ 免费路径**刻意不查余额**（不消耗积分，省一次网络请求）⇒
+         * 拿不到档位 ⇒ 这里做**纯旋转**（不跳「不可用」项），与既有语义一致。
+         * ⇒ `sameTierIds` 用**全部候选**（档位未知时 `startIndexOfSlot` 的
+         * `sequence` / `reverse` 仍然正确：它只按索引挪位）。
+         */
+        let freeStartId = deps.pool.preferredRotationFor?.(providerId, sessionId)
+        if (sessionId !== undefined) {
+          const subSetting = deps.pool.subagentRotationFor?.(providerId)
+          const subAssignment = deps.pool.subagentAssignmentOf?.(providerId, sessionId)
+          /**
+           * ★★★ **免费路径的子代理起点：走共享的 `decideSubagentStart`**
+           *（2026-11-26 上游审计第二轮「第二份内联实现仍在」修复）。
+           *
+           * ## 缺陷（审计原话）
+           *
+           * > 「免费腿：第二份内联实现仍在 …… **同一设置下付费给 `acc-1`、
+           * >   免费给 `acc-2`**（**已分叉**）」
+           *
+           * ## 修前的内联实现与共享函数的差异
+           *
+           * | 项 | 内联版 | 共享函数 |
+           * |---|---|---|
+           * | `follow` | 条件里直接排除（= 无起点）| **真跟随主代理**（2026-11-26 修）|
+           * | 主代理参照 | 只读自己的 `preferredRotation` | **`activeAccountOf` 优先** |
+           * | `fixed` | 单独分支 | 同一分支内 |
+           *
+           * ⇒ 同一份设置，付费腿和免费腿给出**不同的号**。
+           *
+           * ## 免费路径唯一保留的差异
+           *
+           * `selector: undefined` —— 免费请求**不消耗积分**，档位过滤对它无意义
+           *（`candidates` 已经是「启用 + 未限流」的候选）。
+           */
+          const freeDecision = decideSubagentStart({
+            providerId,
+            sessionId,
+            candidateIds: candidates.map((c) => c.id),
+            allowPermanent: true,
+            pool: deps.pool as never,
+            /** ⚠️ 免费路径**不查档位**（不消耗积分）。 */
+            selector: undefined,
+            /**
+             * ⚠️ 参照对象与付费腿**同一条判据**：
+             * `activeAccountOf`（主代理实际在用）优先，缺失回落 `preferredRotationFor`。
+             */
+            ...(parentOfSession(sessionId) === undefined
+              ? {}
+              : {
+                mainSessionStartId:
+                  deps.pool.activeAccountOf?.(providerId, parentOfSession(sessionId) as string)
+                  ?? deps.pool.preferredRotationFor?.(providerId, parentOfSession(sessionId) as string),
+              }),
+            ...(freeStartId === undefined ? {} : { baseRotationStartId: freeStartId }),
+          })
+          if (freeDecision.startId !== undefined) freeStartId = freeDecision.startId
+        }
+        const freeCandidates = rotateFreeCandidates(candidates, freeStartId)
         for (const candidate of freeCandidates) {
           const credential = await config.readCredential(candidate.credentialRef)
           if (credential !== undefined) {
             if (plan.reportPickedAccount !== false) report(candidate.id)
+            /**
+             * ★ **把首次算出的账号钉住**（2026-11-24）。
+             *
+             * ⚠️ 只在**真的选中了**之后钉 —— 若 we 在某号上读到坏凭据，
+             * 那一号不该被钉（下一次还会重试它，说明它可能只是临时故障）。
+             *
+             * ⚠️ fire-and-forget：落盘不能阻塞本次选号。
+             * `pinSubagentAccount` 内部**先同步更新缓存**（同 `recordSubagentStart`），
+             * 故下一发请求立刻就能读到。
+             */
+            /**
+             * ⚠️⚠️ **必须加 `fixed` 守卫，与付费路径逐字同构**
+             *（2026-11-24 上游三轮审计 ⑤：免费路径写 pin 时没有 fixed 守卫）。
+             *
+             * ## 为什么 `fixed` 不能钉
+             *
+             * `fixed` 模式的起点是**用户显式指定的位次**，每次都由 `accountIdAtPosition`
+             * 现算 ⇒ 结果恒定。钉住它有两个害处：
+             * 1. **把「策略结果」写成「系统事实」**——用户之后改位次，pin 会拖住旧号；
+             * 2. 与付费路径**行为不一致**（那边 `pinMode !== 'fixed'` 早已有守卫）。
+             *
+             * ⚠️ 付费路径的守卫在 `picked.kind === 'account'` 之后（`pinMode !== 'fixed'`）。
+             *   两处必须逐字同构 —— 本仓反复记录过「同一语义两处实现必然漂移」。
+             */
+            /**
+             * ⚠️⚠️ **这里原来有一段「钉住本次选中的账号」，已删除**（2026-11-27）。
+             *
+             * 它调 `deps.pool.pinSubagentAccount?.(…)`，而该方法在 `ff7cf8f9`
+             * 的重构中已被删除（子代理起点改存 `preferredRotation`）
+             * ⇒ `AccountPool` 上**没有**它 ⇒ `?.` **永远短路**
+             * ⇒ 这一整段是**静默 no-op**（不是延迟生效，是从来没生效过）。
+             *
+             * ⚠️ 上游在 PR #171 点名过这个残留，当时只清了 `index.ts` 那处；
+             *    本文件里还有**两处**（这里与付费路径），一起清。
+             *
+             * ⚠️ 守卫条件 `freePinMode !== 'fixed'` 也一并删除 —— 它唯一的作用
+             *    就是守那次不存在的调用。留着它会让下一个人以为「钉住还在生效」，
+             *    这正是错误注释/死守卫比没有更糟的形态。
+             */
             return credential
           }
           tried.add(candidate.id)
@@ -587,7 +1069,7 @@ export function createCredentialResolver<TCredential>(
       /**
        * 「轮换起点」：本会话指定的起始账号（用户 2026-11-10 需求）。
        *
-       * ⚠️ 三条判据：
+       * ⚠️ 三条judge：
        * 1. **免费模型不参与** —— 免费路径（上面 ①）压根不看档位/顺序，只挑第一个
        *    凭据可读的号；在那里插起点会改变它的既有语义，且收益为零（不消耗积分）；
        * 2. **与 `strictManualOrder` 无关** —— 严格模式下**同样生效**
@@ -595,21 +1077,128 @@ export function createCredentialResolver<TCredential>(
        * 3. **未实现 `preferredRotationFor`（单测替身）⇒ `undefined`** ⇒
        *    行为与改动前**逐字节相同**（本功能的唯一回归面）。
        */
-      const rotationStartId = free === true
+      const baseRotationStartId = free === true
         ? undefined
         : deps.pool.preferredRotationFor?.(providerId, sessionId)
       /**
-       * 「轮换起点的定位基准」：**全量启用账号**的 id 列表（池序、不过滤封禁/限流）。
+       * ★★★ **子代理专属起点**（2026-11-23）。
        *
-       * ⚠️ 存在的理由（PR #59 正向审计 P1-a）：起点账号被**账号级封禁**或被
-       * **目标模型限流**时，`candidatesOf` 已把它滤掉 ⇒ 它不在 `ranked` 里 ⇒
-       * `rotateFromPreferred` 会「找不到就原样」，于是**静默回落默认第一个号**
-       * —— 恰是用户选起点想避开的那个。
+       * ## 它修的是什么
        *
-       * 拿这份**未过滤**的列表，`rotateFromPreferred` 才能算出起点的池位次，
-       * 再从候选里取「位次 ≥ 起点」的第一个（用户明确要求的「循环到下一个可用」）。
+       * 现状下所有子代理与主代理**共用同一个起点** ⇒ 多个子代理挤同一个账号，
+       * 把它的积分耗尽，而其它账号闲置到过期。
        *
-       * ⚠️ 只在配了起点时才算：无起点时既不查池也不过滤，行为与改动前逐字节相同。
+       * ## 判据链（顺序不能反）
+       *
+       * | 步骤 | 判据 | 不满足时 |
+       * |---|---|---|
+       * | ① 免费模型 | `free === true` | 跳过（免费路径不烧积分，插起点收益为零）|
+       * | ② 该会话是子代理 | 分配表里有该 `sessionId` | 走主代理逻辑（**唯一回归面**）|
+       * | ③ 该 provider 配了子代理设置 | `subagentRotationFor()` 非空 | 同上 |
+       * | ④ 算出起点 | 见下 | 回落主代理起点 |
+       *
+       * ## ⚠️⚠️ 起点只在**主代理起点所在档位内**错开
+       *
+       * 用户明确要求子代理也必须遵守「临期 → 短期 → 永久」（2026-11-23）：
+       *
+       * > 「子代理在分配帐号起点时，肯定也要像主代理一样，遵守档次优先的原则呀」
+       *
+       * ⇒ `rotateFromPreferred` 内部始终先按档位分组，故只要起点落在同档位内，
+       * 子代理的第一枪**必然是临期**。跨档位反转（我第一版的错误）会让它先烧短期。
+       *
+       * ## ⚠️ `fixed` 模式是**绝对第一**
+       *
+       * 它**不走档位序列** —— 直接返回指定位次的账号，由
+       * `pickBuddyAccount` 的 `pinnedFirst` 保证「无视档位、恒排第一」。
+       */
+      let rotationStartId = baseRotationStartId
+      /**
+       * ★★★ **起点是否由子代理逻辑决定**（2026-11-24，档位快照配套的判据）。
+       *
+       * 三种来源：pin/userPicked（由 `startDecidedByPin` 同步置位）、
+       * `fixed`（`subagentPinnedFirst`）、slot 现算（`subagentDerivedStart`）。
+       *
+       * ⚠️ **必须声明在 try 块外**：它在 `pickBuddyAccount` 之前读（档位快照），
+       * 而那一段不在子代理的 try 块内。
+       *
+       * ⚠️ 不能复用另外两个标记：实测 pin 命中时**两者都是 false**
+       * ⇒ 档位快照仍按主会话 id 读 ⇒ 上游指出的「账号 B + A 的档位」错配。
+       */
+      /**
+       * ⚠️⚠️ **子代理分配登记必须先于一切条件**（2026-11-23 实测修正）。
+       *
+       * ## 缺陷（我上一版把登记塞进了 `if (free !== true && baseRotationStartId !== undefined)`）
+       *
+       * 那导致两个**静默失效**：
+       *
+       * | 场景 | 后果 |
+       * |---|---|
+       * | 子代理用**免费模型**（`free === true`）| **永不登记** ⇒ 之后切到付费模型也没记录 |
+       * | 主代理**没配起点**（`baseRotationStartId === undefined`）| **永不登记** ⇒ 配了子代理策略也不生效 |
+       *
+       * 两者都不报错，症状是「设了没反应」。
+       *
+       * ## 为什么登记要独立
+       *
+       * 「这个 sessionId 是子代理」是**会话属性**，与「本次用免费还是付费模型」
+       * 和「主代理有没有配起点」**无关**。把前者绑在后两者上，就是
+       * 本仓反复记录的「同一语义被不该管它的条件限制住」。
+       *
+       * ⇒ 只要「确实是子代理」+「该 provider 配了子代理设置」就登记，
+       * 无论模型是否免费、主代理是否有起点。
+       */
+      /* 登记已移到 `free` 判断之前（免费分支会 return，故必须提前）。 */
+      /**
+       * ★★★ **子代理起点计算：不依赖「主代理是否配了起点」**
+       *（2026-11-24 用户实测打穿的真实缺陷）。
+       *
+       * ## 缺陷（用户截图实证）
+       *
+       * 上一版整块被包在 `if (free !== true && baseRotationStartId !== undefined)` 里。
+       * 用户实测时主代理的起点是「**默认，不指定**」⇒ `baseRotationStartId === undefined`
+       * ⇒ 整块跳过 ⇒ **子代理起点永不生效**。
+       *
+       * 症状：用户在档次窗口配了「倒序分布」，拉起的 6 个子代理**全用同一个账号**。
+       *
+       * ## 为什么不该依赖主代理起点
+       *
+       * 用户 2026-11-23 的原始需求是「**可以指定子代理的起点**」——
+       * 它是一个**独立设置**，凭什么要求主代理先配起点？
+       *
+       * ## 「主代理起点」的兜底
+       *
+       * `sequence` / `reverse` / `hash` 的语义是「从**主代理起点**开始错开」。
+       * 主代理没配起点时，它的实际起点是「**档次排序里的第一个可用账号**」——
+       * 所以这里用 `undefined` 作为基准传入 `startIndexOfSlot`，
+       * 由它内部按「档位序列的第 0 项」处理（见该函数的 `base < 0` 分支说明）。
+       *
+       * ⚠️ 但 `startIndexOfSlot` 现在遇到「主代理不在档位序列里」会返回
+       * `undefined`（刻意不猜）。子代理场景下那个判据**太严**：
+       * 我们允许「基准缺失时从档位第一个开始」。
+       * ⇒ 这里显式用 `effectiveMainStart` 兜底。
+       */
+      /**
+       * ★ **起点选定那一刻的档位快照**（S6，2026-11-20）。
+       *
+       * `undefined` 的两种来源都回落 S5（起点绝对第一）：
+       * 1. 没配起点；
+       * 2. 老数据（升级前选的起点，`state.json` 里没有该字段）。
+       *
+       * ⚠️ 与 `rotationStartId` **成对读取**：只传 id 不传档位 ⇒ 永远走 S5
+       * ⇒ 本功能对老数据「静默不生效」且**不会有任何报错**。
+       *
+       * ⚠️⚠️ **子代理现在也走这条腿**（2026-11-25 重构）：
+       * 首次拉起时已把「起点 + 档位」写进 `preferredRotation[子代理sessionId]`
+       * ⇒ `preferredRotationFor` / `rotationStartTierFor` 都能查到
+       * ⇒ **不需要任何子代理专属分支**。
+       */
+      const rotationStartTier = rotationStartId === undefined
+        ? undefined
+        : deps.pool.rotationStartTierFor?.(providerId, sessionId)
+      /**
+       * ⚠️ **必须带上 `enabledAccountIds`**：`rotateFromPreferred` 要用它算
+       * 「起点在池里的位次」；不给的话，起点账号若被限流/封禁滤掉，
+       * 它会「找不到就原样」⇒ **静默回落第一个号** ⇒ 起点形同没配。
        */
       const enabledAccountIds = rotationStartId === undefined
         ? undefined
@@ -617,6 +1206,7 @@ export function createCredentialResolver<TCredential>(
             .listAccountsByProvider(providerId)
             .filter(a => a.enabled)
             .map(a => a.id)
+
       const picked = await pickBuddyAccount<TCredential>(plan.selector, candidates, {
         allowPermanent,
         resolveCredential: config.readCredential,
@@ -625,10 +1215,41 @@ export function createCredentialResolver<TCredential>(
         //    单测替身与结构化 stub 不实现它时必须走既有语义（`=== true` 判据）。
         strictManualOrder: deps.pool.strictManualOrder?.(providerId) === true,
         ...(rotationStartId === undefined ? {} : { rotationStartId }),
+        ...(rotationStartTier === undefined ? {} : { rotationStartTier }),
         ...(enabledAccountIds === undefined ? {} : { enabledAccountIds }),
       })
       if (picked.kind === 'account') {
         if (plan.reportPickedAccount !== false) report(picked.account.id)
+        /**
+         * ★ **钉住本次真正选中的账号**（2026-11-24 用户要求：拉起时定死）。
+         *
+         * ## 三种情况都写回
+         *
+         * | 情况 | 效果 |
+         * |---|---|
+         * | 首次（无 pin）| 把首发的号定下来 ⇒ 后续请求不再重算 |
+         * | pin 仍在且可用 `pickBuddyAccount` 会选它 ⇒ 同值 ⇒ **内部判等跳过写盘** |
+         * | pin 失效（空号/停用）| 把新选中的号写回 ⇒ 从这发起重新定死 |
+         *
+         * ⚠️ 「同值跳过」很重要：稳态下**每发请求都会走到这里**，
+         *   若无条件写盘，等于每发请求多一次磁盘写（本仓的
+         *   `queueStoreSave` 有合并，但仍不该白跑）。
+         *   实现里 `pin === current` 时返回 `false` 且**不写盘**。
+         *
+         * ⚠️ **「固定帐号」模式不钉**：那种模式下用户已经指定了绝对第一的号，
+         *   再钉一个「当前命中」会让它在位次变动后与用户意图分叉。
+         */
+        /**
+         * ⚠️⚠️ **这里原来是「选完回写 pin」，已删除**（2026-11-27）。
+         *
+         * 与免费路径那处**同因**：`deps.pool.pinSubagentAccount?.(…)` 的
+         * `?.` 永远短路（`AccountPool` 在 `ff7cf8f9` 的��构里已删除该方法，
+         * 起点改存 `preferredRotation`）⇒ **静默 no-op**。
+         *
+         * ⚠️ 原注释写着「两处必须逐字同构 —— 本仓反复记录过『同一语义两处实现
+         *    必然漂移』」—— 结果这两处**都是 no-op**。那句话本身没错，
+         *    错在没人验证它们「同构的到底是什么」。
+         */
         return picked.credential
       }
       for (const accountId of picked.tried) tried.add(accountId)

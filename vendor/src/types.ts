@@ -369,7 +369,23 @@ export interface RpcCreateAccountRequest {
    * ⚠️ 来自客户端自报的 RPC 载荷（无 schema 校验）⇒ 读取侧按字面量白名单判，
    * 未登记的值一律当作缺省路径（**不报错、不静默改变语义**）。
    */
-  mode?: 'local-browser' | 'browser' | 'magpie-import'
+  /**
+   * `'cookie'`（**仅豆包**，2026-11-26）：用户从自己浏览器登录豆包后把
+   * `Cookie` 请求头整段粘进来，宿主解析 `sessionid` 落库。
+   *
+   * ⚠️ 为什么要有这条路：豆包扫码在「扫码后」强制要 SDK 现场算的
+   * `sign/qs/a_bogus`（绑定当次 query，纯 HTTP 造不出来），扫码登录在
+   * 无浏览器环境下必然卡在 `2156 服务繁忙`。粘 cookie 不经过 passport 的
+   * 强校验，是等价且稳定的入口。
+   */
+  mode?: 'local-browser' | 'browser' | 'magpie-import' | 'cookie'
+  /**
+   * 粘贴的豆包 cookie 串（**仅 `mode: 'cookie'`**）。
+   *
+   * 允许整段 `Cookie: a=1; b=2` 头，也允许只给 `sessionid=…`；解析时统一
+   * 归一化。凭据里只存这份 cookie 与由 `sessionid` 派生的设备身份。
+   */
+  cookie?: string
   /**
    * 手机号（**仅 Loomy 需要**）。
    *
@@ -1104,6 +1120,17 @@ export interface RpcPermanentLockResponse {
    * Loomy 没有窗口概念（它看服务端的当日池），故不带该字段。
    */
   windowDays?: number
+  /**
+   * 当前生效的「临期」窗口（天）—— 与 {@link windowDays} **同生共死**。
+   *
+   * 面板据此把「15 天内」再切成「临期（< N 天）」与「短期（N ~ 15 天）」两段。
+   *
+   * ⚠️ **必须与 `windowDays` 同时回传**：`imminentDays` 缺席时前端会退化成
+   * 「临期窗口 = 总窗口」（即 `imminent` 恒 0、全部落短期）= 引入三档之前的
+   * 展示形态。那是**有意的向后兼容**，不是缺陷 —— 但若只在部分出口漏传，
+   * 用户会看到「有的渠道四段、有的渠道三段」，且**不会有任何报错**。
+   */
+  imminentDays?: number
 }
 
 /**
@@ -1152,6 +1179,69 @@ export interface RpcCreditsBalanceExtra {
 export interface RpcCreditsBalancesResponse {
   accounts: RpcCreditsBalanceAccount[]
   /**
+   * ★★★ **两个积分阈值**（2026-11-27 正向审计挖出）。
+   *
+   * ⚠️ 这对字段**此前完全不存在** ⇒ `src/usage-badge.ts` 透传时读不到 ⇒
+   * 客户端 `value?.imminentFloor` **恒 `undefined`** ⇒ 整条「按阈值降档」的
+   * 客户端链路是**死接线**（胶囊可用积分、弹窗排序全按 0 跑，与服务端选号分叉）。
+   *
+   * ⚠️ 它靠「对象 spread」逃过 tsc：读不存在的属性得到 `undefined` 是合法 TS。
+   * ⇒ **类型缺字段 = 运行时静默失效**。
+   */
+  imminentFloor?: number
+  /** ★ 纯短期下限（`expiring - imminent` ≤ 它 ⇒ 按永久排队）。 */
+  expiringFloor?: number
+  /**
+   * ★★★ **本次读数是否来自磁盘缓存**（2026-11-21，仅供客户端**内部**判断）。
+   *
+   * ## 为什么需要它
+   *
+   * 磁盘缓存让「重启后首屏」从 1~2 秒降到毫秒级，代价是**首帧显示的是上次会话的旧值**。
+   * 服务端在返回旧值的同时会 fire-and-forget 刷新，新值在 1~2 秒后就绪。
+   *
+   * **但客户端不会自动重绘** —— 面板只在「挂载 / 切 provider / 手动刷新」时读一次
+   *（60 秒轮询此前**只对 modelscope 生效**，见 `jet-hub.js` 的
+   * `if (provider !== 'modelscope') return`）。
+   *
+   * ⇒ 用户实测：「重启后过了 3 秒首次打开，显示的还是很旧的旧值」
+   *（`workbuddy` 面板：可用 269.68，而真实值已是 246.22）。
+   *
+   * ## 用法（客户端）
+   *
+   * 本字段**不上屏**（用户明确要求「前端不显示任何信息」），只用于决定
+   * 「是否在 2~3 秒后静默补读一次」。
+   *
+   * ⚠️ **不要用它渲染任何文案** —— 那是用户明确否决过的做法
+   *（他原话：「我要求的是显示积分，而不是积分的来源」）。
+   *
+   * ## 语义
+   *
+   * - `true` ⇒ 本次读数**至少有一个账号**来自磁盘缓存（可能是混合：部分缓存 + 部分实时）；
+   * - 省略 / `false` ⇒ 全部来自实时查询（或内存新鲜值）。
+   *
+   * ⚠️ 是「任一命中即为 true」而不是「全部命中」：只要有一条旧值，
+   * 界面就可能显示旧数字 ⇒ 都该触发补读。
+   */
+  fromCache?: boolean
+  /**
+   * 该 provider 当前是否处于「**锁定永久积分**」状态。
+   *
+   * ⚠️⚠️ 2026-11-18 补齐（真实缺陷）：客户端「可用积分 = 短期 + 临期」的显示
+   *    完全依赖本字段（`value.locked`），但此前**本响应从未回传它**
+   *    ⇒ `value.locked` 恒为 `undefined` ⇒ 用户明明在面板里锁定了永久积分，
+   *    胶囊与弹窗右上角的「可用/总」却始终不出现（用户报障）。
+   *
+   * ⚠️ 为什么不能由客户端去调 `account.getRotation` 取：那会多一次 RPC、
+   *    且两处读数的时刻不同（面板可能在两次调用之间被改），
+   *    「可用」与「锁定」必须来自**同一次响应**才自洽。
+   *
+   * 语义：
+   * - `true`  ⇒ 选号只消耗短期/临期，客户端显示「可用 X / 总 Y」
+   * - `false` ⇒ 全部积分都可消费，客户端只显示总计
+   * - 缺省（旧后端）⇒ 客户端按 `!== true` 处理，退回只显总计（向后兼容）
+   */
+  locked?: boolean
+  /**
    * 当前生效的「临时积分」窗口（天）—— **CodeBuddy / WorkBuddy / TRAE /
    * LobsterAI 返回**。
    *
@@ -1179,6 +1269,18 @@ export interface RpcCreditsBalancesResponse {
    * 的账号上才非 0**。这不是缺陷，是「上游不下发 ⇒ 不编造」的如实结果（本仓库红线）。
    */
   windowDays?: number
+  /**
+   * 当前生效的「临期」窗口（天）—— 与 {@link windowDays} **同生共死**。
+   *
+   * 判据是 registry 的 `usesExpiryWindow`（不是「是不是 buddy」）：
+   * TRAE / LobsterAI / Qoder / astudio / autoclaw / magicrew / minimax /
+   * officeace 都走同一套按到期时间分桶，故都必须回传。
+   *
+   * ⚠️ 缺席 ⇒ 前端 `normalizeImminentDays` 退化成「临期窗口 = 总窗口」
+   * ⇒ 面板只剩「永久 / 长期 / 短期」三段（临期段消失）。这是**刻意的向后兼容**，
+   * 但只在**所有** `usesExpiryWindow` 渠道都漏传时才自洽；漏一家就会不一致。
+   */
+  imminentDays?: number
 }
 
 /**
@@ -1477,6 +1579,17 @@ export interface RpcModelListRequest {
 export interface RpcModelListEntry {
   id: string
   name: string
+  /**
+   * 模型介绍（适配器从远端读到的原文，如 CodeArts 的
+   * `【限时体验】许愿式编程一键成真`）。
+   *
+   * ⚠️ **缺失 = 该家没下发介绍**（不是空介绍）：客户端据此决定要不要画第二行，
+   * 缺失时逐字节保持旧布局（与全仓「未知不编造」同一条约定）。
+   *
+   * ⚠️ 文案是**上游的**：既不裁 `【限时体验】` 之类前缀，也不改写措辞 ——
+   * 它不代表我们能推断活动时间（时间窗口得看 `billing_discounts` 那类字段）。
+   */
+  description?: string
   /** true = 已关闭（不出现在对话框的模型选择里）。 */
   disabled: boolean
   /**
@@ -2178,6 +2291,31 @@ export interface RpcReasoningDefaultSetEnabledResponse {
   enabled: boolean
 }
 
+/**
+ * RPC: 「新建账号时自动打开浏览器授权页」开关的读取响应（2026-11-23）。
+ *
+ * 开（默认）= 点「+ 新建账号」后宿主 / 客户端自动打开授权页；
+ * 关 = 不自动开窗，把授权链接复制到剪贴板并显示在账号面板里。
+ */
+export interface RpcLoginPreferencesGetEnabledResponse {
+  enabled: boolean
+}
+
+/** RPC: 「新建账号时自动打开浏览器授权页」开关写入请求。 */
+export interface RpcLoginPreferencesSetEnabledRequest {
+  enabled: boolean
+}
+
+/**
+ * RPC: 「新建账号时自动打开浏览器授权页」开关写入响应。
+ *
+ * ⚠️ 回传的是**落盘后重读的值**，不是请求里的值 —— 与 `gateway.setEnabled`
+ * 同取向：客户端一律以后端回传为准，不做乐观更新。
+ */
+export interface RpcLoginPreferencesSetEnabledResponse {
+  enabled: boolean
+}
+
 /** RPC: 「渠道原生搜索」开关的读取响应。 */
 export interface RpcNativeSearchGetEnabledResponse {
   /** `true` = 支持原生搜索的渠道走自己后端的搜索接口；`false` = 全部回官方搜索。 */
@@ -2258,6 +2396,180 @@ export interface RpcStrictManualOrderSetRequest {
  */
 export interface RpcStrictManualOrderSetResponse {
   enabled: boolean
+}
+
+/**
+ * RPC: per-provider 积分分档窗口的**读取**请求。
+ *
+ * 用于面板「分档窗口」弹窗：打开时读一次，显示当前生效的两条线与来源。
+ */
+export interface RpcCreditWindowGetRequest {
+  provider: string
+}
+
+/**
+ * RPC: per-provider 积分分档窗口的**响应**（读写共用）。
+ *
+ * ## ⚠️ 三个字段缺一不可
+ *
+ * | 字段 | 用途 | 缺了会怎样 |
+ * |---|---|---|
+ * | `windowDays` / `imminentDays` | 弹窗输入框的预填值 + 面板分档 | 输入框空白、三档分色错 |
+ * | `source` | 弹窗显示「当前用的是哪一级」 | 用户分不清「我设的 7 天」与「环境变量恰好 7 天」|
+ * | `clamped` | 提示「原填 N 已被钳制为 M」 | **静默改写用户输入**（本仓明令禁止）|
+ */
+export interface RpcCreditWindowResponse {
+  /**
+   * 当前生效的「短期窗口」（天）：距过期 **≤** 此值算「短期」。
+   *
+   * ⚠️ 这是**钳制后**的生效值，不是用户原始输入。
+   */
+  windowDays: number
+  /**
+   * 当前生效的「临期窗口」（天）：距过期 **<** 此值算「临期」。
+   *
+   * ⚠️ 恒 `<= windowDays`（临期 ⊂ 短期，倒挂会让「短期」段变负）。
+   */
+  imminentDays: number
+  /**
+   * 这一对值来自哪一级。
+   *
+   * - `'setting'` = 本渠道单独设置（覆盖了下一级）
+   * - `'env'` = 环境变量
+   * - `'default'` = 内置默认（15 / 5）
+   */
+  source: 'setting' | 'env' | 'default'
+  /**
+   * `imminentDays` 是否被**钳制**过（用户填的临期 > 短期）。
+   *
+   * ⚠️ 弹窗必须据此提示「原填 N 天，已钳制为 M 天」——
+   * 静默改写会让用户以为保存失败或行为异常。
+   */
+  clamped: boolean
+  /**
+   * ★★★ **临期档的积分下限**（2026-11-27 用户需求）。
+   *
+   * `0` = 关闭（不降级）。
+   *
+   * ⚠️⚠️ **必须回传**（上游审计 D2）：不回传 ⇒ 面板回填恒空 ⇒
+   * 用户看不到自己设过的阈值，而且**清不掉它**（清除判据依赖这个值）。
+   */
+  imminentFloor?: number
+  /** ★★★ **短期档的积分下限**（同上）。`0` = 关闭。 */
+  expiringFloor?: number
+}
+
+/**
+ * RPC: per-provider 积分分档窗口的**写入**请求。
+ *
+ * ## ⚠️ 三态语义（`undefined` 与 `0` 必须分清）
+ *
+ * | 传入 | 结果 |
+ * |---|---|
+ * | 两个字段都 `undefined` / 都省略 | **删除本渠道设置**（回落环境变量/默认）|
+ * | `windowDays: 7, imminentDays: 3` | 存 7 / 3 |
+ * | `windowDays: 0` | **合法**（关掉「短期」档 ⇒ 全部算永久）|
+ * | `imminentDays: 0` | **合法**（关掉「临期」档 ⇒ 全部落「短期」）|
+ *
+ * ⚠️ 无法用 `null` 表达「清除」：JSON 的 `null` 到这里是 `null` 而非
+ * `undefined`，两者都按「未提供」处理（保守：不会误清用户设置）。
+ *
+ * ⚠️ 只传一个字段时，另一个**保持原值**（不是清空）—— 弹窗总是两个都传，
+ * 但允许「只清一项」的调用方。
+ */
+/**
+ * ★ RPC: 档次窗口用的「可选模型 + 思考强度」清单（2026-11-23）。
+ *
+ * ## 为什么单独开一个端点
+ *
+ * `model.list` 的返回形状是「设置页的完整目录」，不含 `efforts`；
+ * 而档次窗口只需要「**已启用**的模型 + 它们的思考档位」这一小块。
+ *
+ * ⚠️ 不复用 `model.list`：那会让设置页的响应跟着膨胀（它已有 20+ 字段），
+ * 且「已启用」这条过滤与设置页的「全部 + 禁用标记」语义不同。
+ */
+export interface RpcCreditWindowModelsRequest {
+  provider: string
+}
+
+/**
+ * 一个可选模型。
+ */
+export interface RpcCreditWindowModelEntry {
+  /** 模型 id（写进 `subagent.model` 的值）。 */
+  id: string
+  /** 展示名（列表里显示的文字，含计费倍率后缀）。 */
+  name: string
+  /**
+   * 该模型的思考档位（弱 → 强）。
+   *
+   * ⚠️ 空数组 = 该模型**不支持**思考 ⇒ UI 不渲染强度下拉。
+   */
+  efforts: ReadonlyArray<{ id: string; name: string }>
+  /** 默认档位（渠道或上游给的）。`undefined` = 没有默认，UI 取 `efforts` 的**最后一档**（最强）。 */
+  defaultEffort?: string
+}
+
+/** RPC: 档次窗口可选模型清单响应。 */
+export interface RpcCreditWindowModelsResponse {
+  models: RpcCreditWindowModelEntry[]
+  /**
+   * 该渠道设置里的「默认最高档」策略是否开启。
+   *
+   * ⚠️ `true` ⇒ UI 的强度下拉默认选 `efforts` 的**最后一档**；
+   * `false` ⇒ 用模型自己的 `defaultEffort`。
+   */
+  preferHighestEffort?: boolean
+}
+
+export interface RpcCreditWindowSetRequest {
+  provider: string
+  windowDays?: number
+  imminentDays?: number
+  /**
+   * ★★★ **临期档的积分下限**（2026-11-27 用户需求）。
+   *
+   * 临期剩余 **≤ 该值** ⇒ 不算临期 ⇒ 降级按「短期」排队。
+   *
+   * | 传入 | 行为 |
+   * |---|---|
+   * | `undefined`（不传该键）| **不动**（合并语义，与 `windowDays` 一致）|
+   * | **`0`** | **关掉阈值**（用户主动清除）|
+   * | `> 0` | 设该下限 |
+   *
+   * ⚠️⚠️ **`0` 与「不传」是两件事**：前者是用户的清除意图，后者是「这次没提它」。
+   *   若把 `0` 也当成「不传」，用户**永远关不掉已设的阈值**
+   *   （面板空着、实际还在降级）—— 这是「保存了但没生效」的经典形态。
+   */
+  imminentFloor?: number
+  /** ★★★ **短期档的积分下限**（同上）。语义逐字相同。 */
+  expiringFloor?: number
+  /**
+   * ★ 子代理专属设置（2026-11-23）。
+   *
+   * `undefined` = **不动**它（合并语义）；传 `null` = **清除**它。
+   * ⚠️ 与 `windowDays` / `imminentDays` 的「undefined = 不动」一致 ——
+   * 用户在「子代理」那块点保存，不该顺带把窗口天数重置。
+   */
+  subagent?: RpcSubagentRotationSetting | null
+}
+
+/**
+ * ★ 子代理设置的 RPC 形状（2026-11-23）。
+ *
+ * ⚠️ 与 `SubagentRotationSetting` **字段一致但不复用同一个类型**：
+ * RPC 层要能表达「非法值」以便端点做**严格校验**并回 `bad-request`
+ *（用户 2026-11-23 的要求：非法值不得静默丢弃）。
+ */
+export interface RpcSubagentRotationSetting {
+  /** 起点策略：`follow` / `sequence` / `reverse` / `hash` / `fixed`。 */
+  startMode?: string
+  /** `fixed` 模式的账号位次（1-based）。 */
+  fixedPosition?: number
+  /** 子代理模型 id（本 provider 内）。 */
+  model?: string
+  /** 思考强度 id（模型声明的渐之一）。 */
+  reasoningEffort?: string
 }
 
 /**
@@ -2669,6 +2981,19 @@ export interface RpcUsageBadgeResponse {
   disabledCount: number
   /** 临时 / 长期分桶的窗口天数（沿用 `credits.balances` 的口径）。 */
   windowDays?: number
+  /** 「临期」子窗口天数（与 {@link windowDays} 同生共死，缺省时前端退化成三段）。 */
+  imminentDays?: number
+  /**
+   * 该 provider 当前是否「**锁定永久积分**」。
+   *
+   * ⚠️ 2026-11-18 补（真实缺陷）：客户端「可用积分 = 短期 + 临期」的显示
+   *    完全依赖本字段（`value.locked`），但徽标响应此前**从未回传它**
+   *    ⇒ 用户明明在面板里锁定，胶囊与弹窗右上角的「可用/总」始终不出现。
+   *
+   * - `true`  ⇒ 显示「可用 X / 总 Y」
+   * - `false` / 缺省 ⇒ 只显示总计（未锁定时两者相等，多显示一组是噪音）
+   */
+  locked?: boolean
   /** 订阅读数；该渠道没有订阅数据、或订阅查询失败时**整个字段缺席**。 */
   subscription?: RpcUsageBadgeSubscription
   /** 当前生效的显示偏好（顺带回传，省一次往返）。 */
@@ -2737,9 +3062,19 @@ export interface RpcUsageBadgePreferenceResponse {
  * 数据来自进程内存的 `src/token-ledger.ts`：记账点在注册收敛层
  * （`llm-register-compat.ts` 的包装适配器），渠道由网关侧打标区分。
  * **重启即丢**（第 1 期不持久化），UI 需说明这一点而不是伪装成历史报表。
+ *
+ * ⚠️ **汇总与明细的范围不同**（2026-11-20 用户要求）：
+ * - `snapshot.totals` / `snapshot.channels[]` = **进程启动至今全部请求**（无上限）
+ * - `snapshot.entries[]` = 最近 {@link TOKEN_LEDGER_ENTRY_LIMIT} 条
+ *
+ * ⇒ 不要用 `entries` 求和去当汇总。
  */
 export interface RpcUsageTokenLedgerRequest {
-  /** 明细最多多少条；省略 = 服务端上限（`TOKEN_LEDGER_LIMIT`）。 */
+  /**
+   * **明细**最多多少条；省略 = 服务端上限（`TOKEN_LEDGER_ENTRY_LIMIT`，500）。
+   *
+   * ⚠️ 它只影响 `entries[]`，**不影响** `totals` / `channels[]`。
+   */
   limit?: number
 }
 
@@ -2864,6 +3199,18 @@ export interface RpcUsageAutoCheckinState {
    *（否则用户关过一次就再也看不到新结果了）。
    */
   dismissed: boolean
+  /**
+   * ★ 豆包「自动签到」开关的**生效值**（2026-11-22 用户需求：「面板里面加个
+   * 豆包自动签到的开关」）。
+   *
+   * 语义是**三态**的结果值：`AutoCheckinDoc.doubaoEnabled` 有值时以用户的表态
+   * 为准，缺席则跟随 registry 的 `autoCheckinExcluded`（见 `doubaoCheckinEnabled()`）。
+   * 客户端直接照它渲染勾选态，**不要自己再算一遍默认值**。
+   *
+   * ⚠️ 宿主是**旧代码**时本字段缺席：客户端必须按「不渲染这个开关」处理，
+   * 不能当成 `false` —— 那会让用户看到「开关关着」、而豆包其实在自动跑。
+   */
+  doubaoCheckinEnabled: boolean
 }
 
 /**

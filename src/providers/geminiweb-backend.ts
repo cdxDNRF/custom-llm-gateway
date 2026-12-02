@@ -194,7 +194,107 @@ async function downloadVerified(
 export interface GeminiWebCookieAccount {
   id: number
   label?: string
+  authuser?: number
+  status?: string
+  health?: string
+  fail_count?: number
+  last_error?: string
+  last_ok_at?: number
+  last_used_at?: number
+  proxy_name?: string
+  has_osid?: boolean
+  has_1psidts?: boolean
   [key: string]: unknown
+}
+
+export interface GeminiWebProxyInfo {
+  id: number
+  name?: string
+  url?: string
+  enabled?: boolean
+  fail_count?: number
+  last_error?: string
+}
+
+export interface GeminiWebCheckResult {
+  ok: boolean
+  detail: string
+  proxyName?: string
+  tookMs?: number
+}
+
+export type GeminiWebProxyRecoveryAction = 'reset' | 'held' | 'disabled' | 'empty' | 'stuck' | 'error' | 'retried'
+
+export interface GeminiWebProxyRecovery {
+  action: GeminiWebProxyRecoveryAction
+  origin: string
+  ids?: number[]
+  backoffMs?: number
+  already?: boolean
+  message?: string
+}
+
+export const GEMINI_WEB_PROXY_RECOVERY_BACKOFF_MS = 60_000
+
+/**
+ * 识别后台代理池彻底不可用时返回的两种 502 错误：
+ * - `unavailable`：`proxy_unavailable`（代理全进熔断或已停用）
+ * - `dial`：经代理拨号直接被本地代理端口拒绝连接（`connection refused`）
+ */
+export function classifyGeminiWebProxyFailure(message: string): 'unavailable' | 'dial' | null {
+  if (typeof message !== 'string' || message.length === 0) return null
+  if (message.includes('proxy_unavailable')) return 'unavailable'
+  if (
+    message.includes('upstream error:')
+    && /connection refused/i.test(message)
+    && /proxyconnect|socks connect|proxy/i.test(message)
+  ) {
+    return 'dial'
+  }
+  return null
+}
+
+function extractDialTarget(message: string): string {
+  const v4 = /dial tcp (\d{1,3}(?:\.\d{1,3}){3}):(\d+)/.exec(message)
+  if (v4 !== null) return `${v4[1]}:${v4[2]}`
+  const v6 = /dial tcp \[([^\]]+)\]:(\d+)/.exec(message)
+  if (v6 !== null) return `[${v6[1]}]:${v6[2]}`
+  return ''
+}
+
+function formatRecoveryWait(backoffMs?: number): string {
+  const seconds = Math.max(1, Math.round((backoffMs ?? GEMINI_WEB_PROXY_RECOVERY_BACKOFF_MS) / 1000))
+  return seconds % 60 === 0 ? `${seconds / 60} 分钟` : `${seconds} 秒`
+}
+
+/** 把代理 502 失败原因与单次自动解封状态翻译成面向用户的中文排障提示。 */
+export function explainGeminiWebProxyFailure(
+  kind: 'unavailable' | 'dial',
+  upstreamMessage: string,
+  recovery: Partial<GeminiWebProxyRecovery> = {},
+): string {
+  const admin = recovery.origin ? `${recovery.origin}/admin` : '本地后端管理面板'
+  if (kind === 'dial') {
+    const where = extractDialTarget(upstreamMessage)
+    const target = where ? `${where} ` : ''
+    if (recovery.action === 'retried') {
+      return `代理连不上（${target}拒绝连接）。熔断已自动解开并重试一次，请确认 Clash / 本地代理已启动且端口正确（不会自动改走直连）。`
+    }
+    return `代理连不上（${target}拒绝连接）。请确认 Clash / 本地代理已启动、地址和端口正确（不会自动改走直连）。`
+  }
+  if (recovery.action === 'disabled') {
+    return `代理池里的出口都已停用，请求没有发出。网关不会自动重新启用或改走直连；请到 ${admin} 启用代理后重试。`
+  }
+  if (recovery.action === 'held') {
+    return `代理处于熔断冷却中（默认约 120 分钟）。刚刚已自动重置过一次仍不可用，${formatRecoveryWait(recovery.backoffMs)}内不会重复重置；请检查代理是否正常后稍等再试，或到 ${admin} 手动重置。`
+  }
+  if (recovery.action === 'error') {
+    return `代理处于熔断冷却或停用状态，自动重置失败（${recovery.message || '未知错误'}）。请到 ${admin} 手动重置（不会自动改走直连）。`
+  }
+  if (recovery.action === 'empty' || recovery.action === 'stuck') {
+    return `代理池当前没有可用出口，请求没有发出。请到 ${admin} 检查代理是否启用或仍在熔断（不会自动改走直连）。`
+  }
+  return `代理已停用或处于熔断冷却中（默认约 120 分钟），请求没有发出。请检查代理或到 ${admin} 重置熔断（不会自动改走直连）。`
 }
 
 export interface GeminiWebBackendOptions {
@@ -216,6 +316,9 @@ export class GeminiWebBackend {
   private child: ChildProcess | undefined
   private starting: Promise<void> | undefined
   private verifiedHash = false
+  private proxyRecoveryHold: { until: number; fingerprint: string; origin: string; backoffMs: number } | undefined
+  private proxyLastLift: { until: number; origin: string; backoffMs: number } | undefined
+  private proxyRecoveryFlight: Promise<GeminiWebProxyRecovery> | undefined
   private readonly log: GeminiWebLog
 
   constructor(private readonly options: GeminiWebBackendOptions) {
@@ -420,12 +523,18 @@ export class GeminiWebBackend {
     return data
   }
 
+  /** 列出后端代理池配置。 */
+  async listProxies(): Promise<GeminiWebProxyInfo[]> {
+    const data = await this.adminCall('GET', 'proxies')
+    const items = Array.isArray(data.items) ? data.items : Array.isArray(data) ? data : []
+    return items.filter((item): item is GeminiWebProxyInfo => (
+      typeof item === 'object' && item !== null && Number.isInteger((item as { id?: unknown }).id)
+    ))
+  }
+
   /** 确保代理在后端代理池里（存在、启用、清零失败计数），返回代理 id。 */
   async ensureProxy(proxy: string): Promise<number | undefined> {
-    const listed = await this.adminCall('GET', 'proxies')
-    const items = (Array.isArray(listed.items) ? listed.items : []) as {
-      id?: number; url?: string; name?: string; enabled?: boolean; fail_count?: number
-    }[]
+    const items = await this.listProxies()
     const exact = items.find((p) => p.url === proxy && Number.isInteger(p.id))
     if (exact !== undefined) {
       if (exact.enabled === false) await this.adminCall('PATCH', `proxies/${exact.id}`, { enabled: true })
@@ -436,6 +545,87 @@ export class GeminiWebBackend {
     return Number.isInteger(created.id) ? created.id as number : undefined
   }
 
+  /** 对话或检测成功后清除自动重置保护期，后续若代理短暂抽风可立即再自愈一次。 */
+  noteProxyHealthy(origin?: string): void {
+    const targetOrigin = origin ?? this.endpoint().origin
+    if (this.proxyRecoveryHold?.origin === targetOrigin) {
+      this.proxyRecoveryHold = undefined
+    }
+  }
+
+  /** 重置进程内代理熔断恢复状态（仅供测试隔离状态）。 */
+  resetProxyRecoveryState(): void {
+    this.proxyRecoveryHold = undefined
+    this.proxyLastLift = undefined
+    this.proxyRecoveryFlight = undefined
+  }
+
+  /**
+   * 解除被熔断冷却的已启用代理（单次）：
+   * 仅针对 `enabled !== false && fail_count > 0` 的代理执行 reset，
+   * 绝不启用被用户停用的代理，也不改动 `fallback_direct`；失败后在退避窗口内不重复刷接口。
+   */
+  async recoverCooledProxies(options: { now?: number; backoffMs?: number } = {}): Promise<GeminiWebProxyRecovery> {
+    if (this.proxyRecoveryFlight !== undefined) return this.proxyRecoveryFlight
+    const task = this.recoverCooledProxiesOnce(options).finally(() => {
+      if (this.proxyRecoveryFlight === task) this.proxyRecoveryFlight = undefined
+    })
+    this.proxyRecoveryFlight = task
+    return task
+  }
+
+  private async recoverCooledProxiesOnce(
+    options: { now?: number; backoffMs?: number },
+  ): Promise<GeminiWebProxyRecovery> {
+    const { origin } = this.endpoint()
+    const now = options.now ?? Date.now()
+    const backoffMs = options.backoffMs ?? GEMINI_WEB_PROXY_RECOVERY_BACKOFF_MS
+    const items = await this.listProxies()
+    if (items.length === 0) return { action: 'empty', origin }
+
+    const enabled = items.filter((p) => p.enabled !== false)
+    const cooled: GeminiWebProxyInfo[] = []
+    const seen = new Set<number>()
+    for (const proxy of enabled) {
+      if (!seen.has(proxy.id) && (proxy.fail_count ?? 0) > 0) {
+        seen.add(proxy.id)
+        cooled.push(proxy)
+      }
+    }
+
+    if (cooled.length === 0) {
+      if (enabled.length === 0) return { action: 'disabled', origin }
+      if (this.proxyLastLift !== undefined && this.proxyLastLift.origin === origin && now < this.proxyLastLift.until) {
+        return {
+          action: 'reset',
+          ids: [],
+          origin,
+          backoffMs: this.proxyLastLift.backoffMs,
+          already: true,
+        }
+      }
+      return { action: 'stuck', origin }
+    }
+
+    const fingerprint = cooled.map((p) => p.id).sort((a, b) => a - b).join(',')
+    if (
+      this.proxyRecoveryHold !== undefined
+      && this.proxyRecoveryHold.origin === origin
+      && this.proxyRecoveryHold.fingerprint === fingerprint
+      && now < this.proxyRecoveryHold.until
+    ) {
+      return { action: 'held', origin, backoffMs: this.proxyRecoveryHold.backoffMs }
+    }
+
+    for (const proxy of cooled) {
+      await this.adminCall('POST', `proxies/${proxy.id}/reset`)
+    }
+    const ids = cooled.map((p) => p.id)
+    this.proxyRecoveryHold = { until: now + backoffMs, fingerprint, origin, backoffMs }
+    this.proxyLastLift = { until: now + backoffMs, origin, backoffMs }
+    return { action: 'reset', ids, origin, backoffMs }
+  }
+
   /** 列出后端里已导入的 Cookie 账号。 */
   async listCookies(): Promise<GeminiWebCookieAccount[]> {
     const data = await this.adminCall('GET', 'cookies')
@@ -443,6 +633,32 @@ export class GeminiWebBackend {
     return items.filter((item): item is GeminiWebCookieAccount => (
       typeof item === 'object' && item !== null && Number.isInteger((item as { id?: unknown }).id)
     ))
+  }
+
+  /** 实测指定后端 Cookie 是否仍可登录 gemini.google.com（不删除账号）。 */
+  async checkCookie(id: number): Promise<GeminiWebCheckResult> {
+    await this.ensureRunning()
+    try {
+      const data = await this.adminCall(
+        'POST',
+        `cookies/${id}/check`,
+        undefined,
+        `后端 ${ADMIN_TIMEOUT_MS / 1000} 秒内没检测完 Cookie #${id}（多半是代理或网络连不上 gemini.google.com）`,
+      )
+      return {
+        ok: data.ok === true,
+        detail: typeof data.detail === 'string' && data.detail.trim().length > 0
+          ? data.detail.trim()
+          : (data.ok === true ? '登录态有效' : '检测未通过'),
+        ...(typeof data.proxy_name === 'string' && data.proxy_name.length > 0 ? { proxyName: data.proxy_name } : {}),
+        ...(typeof data.took_ms === 'number' ? { tookMs: data.took_ms } : {}),
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        detail: error instanceof Error ? error.message : String(error),
+      }
+    }
   }
 
   /**

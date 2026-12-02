@@ -278,6 +278,7 @@ main { max-width: 1500px; margin: 0 auto; padding: 22px 24px 60px; }
 }
 .log-error { color: var(--err); }
 .log-warn { color: var(--warn); }
+.log-ok { color: var(--ok); }
 
 .empty { color: var(--text-faint); font-size: 12.5px; padding: 16px 0; text-align: center; }
 

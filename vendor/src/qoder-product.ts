@@ -76,6 +76,8 @@ export interface QoderFallbackModel {
   supportsThinking?: boolean
   /** 是否免费额度模型（远端 `is_free`）。 */
   isFree?: boolean
+  /** 仅当远端 app 目录有、CLI 目录没有时标记；普通模型仍沿用 CLI gateway identity。 */
+  requiresAppIdentity?: boolean
   /**
    * 计费倍率（目录 `price_factor`）。
    *
@@ -227,12 +229,51 @@ export interface QoderModelPromotion {
   /**
    * 中文角标文案（远端 `badge.zh`，如「错峰 4 折」）。
    *
-   * ⚠️ **当前不参与展示**：Qoder 的折扣已统一为「原价→折后价」箭头形态
-   * （与 TRAE / buddy 一致），角标与箭头信息**冗余**（0.2/0.5 本就是 4 折）。
-   * 字段保留是因为它是目录下发的原始数据，重新采集时仍可对照；
-   * 若将来要恢复角标，改 `qoderDisplayName` 即可。
+   * ⚠️ **不参与展示名**：Qoder 的折扣在名字里统一为「原价→折后价」箭头形态
+   * （与 TRAE / buddy 一致），箭头与角标信息**冗余**（0.2/0.5 本就是 4 折）。
+   *
+   * ✅ 但它是**徽标**那条腿的文案来源（issue #101，见 `src/model-promotions.ts`
+   * 的 `qoderPromotionCandidate`）：箭头讲的是「现在多少钱」，徽标讲的是
+   * 「上游说这是一条活动」。两个表面各说一件事，都由**同一份目录数据**驱动，
+   * 因此谁也不许「顺手」把另一个删掉。
    */
   badgeZh?: string
+  /** 英文角标文案（远端 `badge.en`，如「Off-Peak 60% off」）。徽标腿用。 */
+  badgeEn?: string
+  /**
+   * 活动说明的中文原文（远端 `promotion.description.zh`，如
+   * 「错峰时段4折优惠（10 PM-8 AM UTC+8）」）。
+   *
+   * ⚠️ **这是上游原话，不是我们能算出来的东西**：官方渲染层把它当
+   * `promotionDescription` 放进条目 detail（即**悬停那句**），而 `badge` 只是行上的
+   * 短标签。本仓原先**整条丢掉**它（解析层只读 badge），而 #110 已经把悬停出口
+   * （`src/promotion-tooltip.ts` 的 `promotionTooltip`）建好 —— 故这里补读，
+   * 由 `qoderPromotionCandidate` 放进 `ModelPromotion.hover`。
+   *
+   * 实测（2026-11-18）：CN 与国际版每个带 `promotion` 的条目**都**发这两个字段。
+   */
+  descriptionZh?: string
+  /** 活动说明的英文原文（远端 `promotion.description.en`）。悬停腿用。 */
+  descriptionEn?: string
+  /**
+   * 窗口所写的时区（远端 `timezone`，实测 `Asia/Shanghai` / `Asia/Singapore`）。
+   *
+   * ⚠️ 必须原样保留：`22:00–08:00` 离开时区就没有意义，而它是**上游声明**的
+   * 墙钟时间，不是用户本地的。既有 `promotionActiveNow` 按 UTC+8 硬算
+   * （目录时区与用户一致），徽标腿则按本字段算 —— 两个方向的差别见
+   * `src/model-promotions.ts` 里那条「时区兜底」警告。
+   */
+  timezone?: string
+  /** 上游规则 id（远端 `rule_id`，如 `idle_time_model_credit_discount`）。仅用于日志与对账。 */
+  ruleId?: string
+}
+
+/** COSY metadata passed into the QoderContext signer. */
+export interface QoderClientMetadata {
+  client_type: string
+  business_product: string
+  business_type: string
+  scene: string
 }
 
 /**
@@ -305,23 +346,22 @@ export interface QoderProduct {
    * 仅作记录 —— 本插件只支持 prod，**不要**拿它当 prod 的 client id。
    */
   testClientId: string
-  /** 请求体 `metadata.context` 的客户端标识（源码 `Fp()` 的 CLI 默认值）。 */
-  clientMetadata: {
-    client_type: string
-    business_product: string
-    business_type: string
-    scene: string
-  }
+  /** 默认 CLI gateway identity：常规模型与联网搜索继续使用，不随 app-only 模型改变。 */
+  clientMetadata: QoderClientMetadata
+  /**
+   * 官方桌面 app identity，只供 app-only 模型目录探测及被 `requiresAppIdentity` 标记的模型推理。
+   * 真实 Qoder CN/Global 目录对照为 `10/app/app/app`。
+   */
+  appClientMetadata?: QoderClientMetadata
+  /** app-only 模型的推理 session_type；普通模型仍用 WASM 默认的 `qodercli`。 */
+  appSessionType?: string
   /**
    * `/sash/` 端点（用量、活动）的 `Cosy-ClientType` 头取值。
    *
    * ⚠️ **与 `clientMetadata.client_type` 不是同一个身份，不要合并**：
    *
-   * - `clientMetadata.client_type`（`'5'` + `business_product:'cli'`）对应源码
-   *   `Fp()` 的 **CLI** 默认值，用于**推理请求体**的加密信封 `metadata`；
-   * - 本值（`'10'`）对应官方**桌面客户端**身份 —— 源码里是一个冻结常量
-   *   `Mh = Object.freeze({ clientType: 10, businessProduct: 'app', sessionType: 'app' })`，
-   *   官方拿它请求 `/sash/api/v1/me/campaigns`。
+   * - `clientMetadata` 用于 `/algo` 的 COSY 网关身份与加密推理；
+   * - 本值（`'10'`）对应官方桌面客户端的 `/sash` 身份。
    *
    * 服务端按这个头进入活动下发分支（真实缺陷，2026-09-25 定位）：
    *
@@ -544,6 +584,13 @@ export const QODER: QoderProduct = {
     business_type: 'agent',
     scene: 'assistant',
   },
+  appClientMetadata: {
+    client_type: '10',
+    business_product: 'app',
+    business_type: 'app',
+    scene: 'app',
+  },
+  appSessionType: 'app',
   // 官方桌面客户端身份（源码常量 `Mh.clientType`）。仅用于 `/sash/` 端点。
   sashClientType: '10',
   userAgentPrefix: 'qoder',
@@ -711,18 +758,21 @@ export const QODER_CN: QoderProduct = {
   // E2：CN 的 `authClientIds.test` 与 `prod` **同一个值**，因此不存在国际版
   // `J_a` / `G_a` 被读反的那类风险。字段仍保留以免改动 `QoderProduct` 形状。
   testClientId: '732aef47-9cf2-46a2-95fe-4cebb5d0d1fa',
-  // 沿用国际版的 **CLI** 身份（源码 `Fp()` 默认值）。
-  // ⚠️ CN 桌面端自己用的是 `Fh`（clientType 10 / businessProduct 'app' /
-  // sessionType 'app' / scene 'app'）。插件走 CLI 身份在国际版实测可用；
-  // CN 是否接受由 e2e 对话探针验证 —— 若被拒，改这一组值，
-  // 但**不要**顺手把下面 `sashClientType` 一起改（那是两个不同身份，
-  // 见 `QoderProduct.sashClientType` 的注释）。
+  // 默认 CLI identity 保持不变；只有真实目录标记为 app-only 的 HungerG
+  // 才会通过 appClientMetadata/sessionType 走桌面 app 请求。`/sash` 仍独立。
   clientMetadata: {
     client_type: '5',
     business_product: 'cli',
     business_type: 'agent',
     scene: 'assistant',
   },
+  appClientMetadata: {
+    client_type: '10',
+    business_product: 'app',
+    business_type: 'app',
+    scene: 'app',
+  },
+  appSessionType: 'app',
   // E10：CN asar 里同样是 `Fh = Object.freeze({ clientType: 10, … })`。
   sashClientType: '10',
   // E11：CN asar 的 sash 请求头 UA 恒为 `"Qoder"`，与国际版一致。

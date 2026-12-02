@@ -16,13 +16,19 @@ import { LlmError, type LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { AccountPool, allAccountsRateLimitedForModel } from '../../vendor/src/account-pool.js'
 import { createGatewayContext, withStateDir, type GatewayContext } from '../core/context.js'
 import { GenericProviderBase } from './generic.js'
+import type { GeminiWebCookieAccount } from './geminiweb-backend.js'
 import type {
+  AccountHealthView,
+  AccountView,
   BalanceView,
   CheckinResult,
   LoginStart,
   LoginSubmit,
   Provider,
   ProviderCapabilities,
+  ProviderCheckItem,
+  ProviderCheckResult,
+  RetestResult,
 } from '../core/provider.js'
 
 function shortId(): string {
@@ -137,6 +143,9 @@ class GenericImpl extends GenericProviderBase implements Provider {
   readonly submitLoginImpl: ((input: LoginSubmit) => Promise<{ ok: boolean; error?: string }>) | undefined
   readonly refreshModelsImpl: (() => Promise<{ count: number }>) | undefined
   readonly removeAccountImpl: ((accountId: string, credentialRaw: string | undefined) => Promise<void>) | undefined
+  readonly listAccountsImpl: (() => Promise<AccountView[]>) | undefined
+  readonly checkHealthImpl: ((accountId?: string) => Promise<ProviderCheckResult>) | undefined
+  readonly retestImpl: ((accountId?: string) => Promise<RetestResult>) | undefined
   readonly disposeImpl: (() => Promise<void> | void) | undefined
 
   constructor(init: {
@@ -158,6 +167,9 @@ class GenericImpl extends GenericProviderBase implements Provider {
      */
     refreshModelsImpl?: () => Promise<{ count: number }>
     removeAccountImpl?: (accountId: string, credentialRaw: string | undefined) => Promise<void>
+    listAccountsImpl?: () => Promise<AccountView[]>
+    checkHealthImpl?: (accountId?: string) => Promise<ProviderCheckResult>
+    retestImpl?: (accountId?: string) => Promise<RetestResult>
     disposeImpl?: () => Promise<void> | void
     refreshAll: () => Promise<void>
     queryBalance?: () => Promise<BalanceView | undefined>
@@ -175,7 +187,27 @@ class GenericImpl extends GenericProviderBase implements Provider {
     this.submitLoginImpl = init.submitLoginImpl
     this.refreshModelsImpl = init.refreshModelsImpl
     this.removeAccountImpl = init.removeAccountImpl
+    this.listAccountsImpl = init.listAccountsImpl
+    this.checkHealthImpl = init.checkHealthImpl
+    this.retestImpl = init.retestImpl
     this.disposeImpl = init.disposeImpl
+  }
+
+  override async listAccounts(): Promise<AccountView[]> {
+    if (this.listAccountsImpl !== undefined) return this.listAccountsImpl()
+    return super.listAccounts()
+  }
+
+  async checkHealth(accountId?: string): Promise<ProviderCheckResult> {
+    if (this.checkHealthImpl === undefined) {
+      throw new Error(`${this.displayName} 不支持状态检测`)
+    }
+    return this.checkHealthImpl(accountId)
+  }
+
+  override async retest(accountId?: string): Promise<RetestResult> {
+    if (this.retestImpl !== undefined) return this.retestImpl(accountId)
+    return super.retest(accountId)
   }
 
   /** 「重拉模型目录」：有专用实现走它，否则退回通用路径。 */
@@ -1685,16 +1717,232 @@ export async function createGeminiWebProvider(
     warn: (message: string) => gateway.logger.warn(message),
   })
 
+  const lastChecks = new Map<string, AccountHealthView>()
+
+  const readCookieId = (credentialRefName: string): number | undefined => {
+    const raw = gateway.credentials.get(credentialRefName)
+    if (raw === undefined) return undefined
+    try {
+      const parsed = JSON.parse(raw) as { cookieId?: unknown }
+      return typeof parsed.cookieId === 'number' && Number.isInteger(parsed.cookieId)
+        ? parsed.cookieId
+        : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  const summarizeCookieHealth = (cookie: GeminiWebCookieAccount): AccountHealthView => {
+    const lastError = typeof cookie.last_error === 'string' ? cookie.last_error.trim() : ''
+    const failCount = typeof cookie.fail_count === 'number' ? cookie.fail_count : 0
+    const lastOkAt = typeof cookie.last_ok_at === 'number' && cookie.last_ok_at > 0
+      ? cookie.last_ok_at * 1000
+      : undefined
+    if (cookie.status !== undefined && cookie.status !== 'enabled') {
+      return { ok: false, statusText: `异常：后端已停用（${lastError || cookie.status}）` }
+    }
+    if ((cookie.health !== undefined && cookie.health !== 'ok') || failCount > 0) {
+      return {
+        ok: false,
+        statusText: `异常：${lastError || `连续失败 ${failCount} 次`}（请点「检测」或重导 Cookie）`,
+      }
+    }
+    if (lastOkAt !== undefined) {
+      return { ok: true, statusText: '状态正常 · 上次成功', checkedAt: lastOkAt }
+    }
+    return { ok: true, statusText: '已导入 · 可点「检测」验证登录态' }
+  }
+
+  const runHealthCheck = async (accountId?: string): Promise<ProviderCheckResult> => {
+    const checkedAt = Date.now()
+    const items: ProviderCheckItem[] = []
+    try {
+      await backend.ensureRunning()
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error)
+      items.push({ name: '本地后端（gemini-web2api-go）', ok: false, detail: msg })
+      return { ok: false, checkedAt, summary: `后端启动/连接失败：${msg}`, items }
+    }
+
+    const ep = backend.endpoint()
+    items.push({ name: '本地后端（gemini-web2api-go）', ok: true, detail: `运行正常（${ep.origin}）` })
+
+    const proxies = await backend.listProxies().catch(() => undefined)
+    if (proxies !== undefined) {
+      const activeProxy = proxies.find((p) => p.enabled !== false)
+      if (activeProxy !== undefined) {
+        const failInfo = (activeProxy.fail_count ?? 0) > 0
+          ? `（近期失败 ${activeProxy.fail_count} 次${activeProxy.last_error ? `：${activeProxy.last_error}` : ''}）`
+          : ''
+        items.push({
+          name: `代理配置（${activeProxy.name || `#${activeProxy.id}`}）`,
+          ok: (activeProxy.fail_count ?? 0) === 0,
+          detail: `${activeProxy.url || '已配置'}${failInfo}`,
+        })
+      } else {
+        items.push({
+          name: '代理配置',
+          ok: false,
+          detail: '代理池为空或未启用（国内直连 gemini.google.com 通常会超时，请在 gemini.env 配置 PROXY=）',
+        })
+      }
+    }
+
+    const cookies = await backend.listCookies().catch(() => [])
+    const cookieById = new Map(cookies.map((c) => [c.id, c]))
+    const allAccounts = await pool.listAccounts('geminiweb')
+    const targets = allAccounts.filter((a) => (
+      accountId !== undefined ? a.id === accountId : a.enabled
+    ))
+
+    if (targets.length === 0) {
+      items.push({
+        name: '账号登录态',
+        ok: false,
+        detail: allAccounts.length === 0
+          ? '尚未导入任何 Gemini Web 账号，请点「+ 新建账号」粘贴 Cookie'
+          : '所有账号均处于停用状态',
+      })
+      return { ok: false, checkedAt, summary: '没有可检测的已启用账号', items }
+    }
+
+    let okCount = 0
+    for (const account of targets) {
+      const cookieId = readCookieId(account.credentialRef)
+      if (cookieId === undefined) {
+        const msg = '网关凭据缺少 cookieId，请删除该账号后重新导入 Cookie'
+        lastChecks.set(account.id, { ok: false, statusText: `异常：${msg}`, checkedAt })
+        items.push({ name: account.nickname, ok: false, detail: msg })
+        continue
+      }
+      if (!cookieById.has(cookieId)) {
+        const msg = `后端库中不存在 Cookie #${cookieId}（可能被清空或删库），请重新导入 Cookie`
+        lastChecks.set(account.id, { ok: false, statusText: `异常：${msg}`, checkedAt })
+        items.push({ name: account.nickname, ok: false, detail: msg })
+        continue
+      }
+      const res = await backend.checkCookie(cookieId)
+      const tookText = res.tookMs !== undefined ? ` · ${(res.tookMs / 1000).toFixed(1)}s` : ''
+      const proxyText = res.proxyName ? ` · 代理 ${res.proxyName}` : ''
+      if (res.ok) {
+        okCount += 1
+        lastChecks.set(account.id, {
+          ok: true,
+          statusText: `可用 · ${res.detail}${tookText}`,
+          detail: res.detail,
+          checkedAt,
+        })
+        items.push({
+          name: account.nickname,
+          ok: true,
+          detail: `${res.detail}${tookText}${proxyText}`,
+        })
+      } else {
+        const failText = `${res.detail}${tookText}（建议从无痕窗口重新复制 Cookie 导入）`
+        lastChecks.set(account.id, {
+          ok: false,
+          statusText: `异常：${res.detail}（请重新导入 Cookie）`,
+          detail: res.detail,
+          checkedAt,
+        })
+        items.push({ name: account.nickname, ok: false, detail: failText })
+      }
+    }
+
+    const allOk = okCount === targets.length
+    const summary = allOk
+      ? `检测通过：${okCount}/${targets.length} 个账号登录态有效`
+      : `检测异常：仅 ${okCount}/${targets.length} 个账号可用，请检查或重导失效 Cookie`
+    return { ok: allOk, checkedAt, summary, items }
+  }
+
   return new GenericImpl({
     id: 'geminiweb',
     displayName: 'Gemini Web',
     capabilities: {
       login: true, dailyCheckin: false, balance: false,
-      permanentLock: false, multiAccount: true, refresh: false,
+      permanentLock: false, multiAccount: true, refresh: false, check: true,
     },
     adapter: adapter as LlmAdapter,
     pool,
     gateway,
+    listAccountsImpl: async () => {
+      const accounts = await pool.listAccounts('geminiweb')
+      let cookieById: Map<number, GeminiWebCookieAccount> | undefined
+      if (accounts.length > 0 && await backend.isUp().catch(() => false)) {
+        const cookies = await backend.listCookies().catch(() => undefined)
+        if (cookies !== undefined) cookieById = new Map(cookies.map((c) => [c.id, c]))
+      }
+      return accounts.map((a) => {
+        const cached = lastChecks.get(a.id)
+        let health: AccountHealthView | undefined = cached
+        if (cookieById !== undefined) {
+          const cookieId = readCookieId(a.credentialRef)
+          if (cookieId === undefined) {
+            health = { ok: false, statusText: '异常：缺少后端 Cookie 引用，请重新导入' }
+          } else {
+            const cookie = cookieById.get(cookieId)
+            if (cookie === undefined) {
+              health = { ok: false, statusText: '异常：后端库中无此账号，请重新导入' }
+            } else {
+              const live = summarizeCookieHealth(cookie)
+              if (!live.ok || cached === undefined || (live.checkedAt ?? 0) > (cached.checkedAt ?? 0)) {
+                health = live
+              }
+            }
+          }
+        }
+        return {
+          id: a.id,
+          nickname: a.nickname,
+          enabled: a.enabled,
+          credentialRef: a.credentialRef,
+          ...(a.expiresAt !== undefined ? { expiresAt: a.expiresAt } : {}),
+          refreshable: a.refreshable,
+          ...(a.modelRateLimits !== undefined ? { modelRateLimits: a.modelRateLimits } : {}),
+          ...(health !== undefined ? { health } : {}),
+        }
+      })
+    },
+    checkHealthImpl: runHealthCheck,
+    retestImpl: async (accountId?: string) => {
+      const report = await runHealthCheck(accountId)
+      const allAccounts = await pool.listAccounts('geminiweb')
+      const targets = allAccounts.filter((a) => (
+        accountId !== undefined ? a.id === accountId : a.enabled
+      ))
+      const results: RetestResult['accounts'] = []
+      let clearedCount = 0
+      let stillLimitedCount = 0
+      for (const account of targets) {
+        const health = lastChecks.get(account.id)
+        if (health?.ok) {
+          const cleared = await pool.clearModelRateLimits(account.id)
+          clearedCount += Math.max(1, cleared)
+          results.push({
+            accountId: account.id,
+            nickname: account.nickname,
+            tested: 1,
+            cleared: [health.detail || 'Cookie 登录态有效'],
+            stillLimited: [],
+          })
+        } else {
+          stillLimitedCount += 1
+          results.push({
+            accountId: account.id,
+            nickname: account.nickname,
+            tested: 1,
+            cleared: [],
+            stillLimited: [{
+              modelId: 'cookie-session',
+              message: health?.detail || report.summary,
+            }],
+            error: health?.detail || report.summary,
+          })
+        }
+      }
+      return { accounts: results, clearedCount, stillLimitedCount }
+    },
     loginImpl: async () => ({
       loginUrl: '',
       accountId: '',
@@ -1747,7 +1995,8 @@ export async function createGeminiWebProvider(
       const models = await adapter.listModels('geminiweb')
       return { count: models.length }
     },
-    removeAccountImpl: async (_accountId, raw) => {
+    removeAccountImpl: async (accountId, raw) => {
+      lastChecks.delete(accountId)
       if (raw === undefined) return
       try {
         const parsed = JSON.parse(raw) as { cookieId?: unknown }
@@ -1761,6 +2010,346 @@ export async function createGeminiWebProvider(
     },
     refreshAll: async () => {
       // Cookie 会话无自动 OAuth 续期；由后端维护与保活。
+    },
+  })
+}
+
+// ───────────────────────── 豆包（Doubao） ─────────────────────────
+
+/**
+ * **豆包渠道**（2026-11-30，同步自上游 `87e2ea3`）。
+ *
+ * 复用 `vendor/src/doubao-*.ts`：
+ * - Cookie 登录（支持 DevTools 请求头与 `Copy as cURL`，按 `sessionid` 判重）
+ * - 会话复用 + 增量发送（`DoubaoAdapter`）
+ * - 每日签到（`node:vm` 沙箱运行 `bdms` SDK 签名）与真实额度读取
+ */
+export async function createDoubaoProvider(
+  dataDir: string,
+  logLevel?: 'debug' | 'info' | 'warn' | 'error',
+): Promise<Provider> {
+  const { gateway, pool } = await makeBase('doubao', dataDir, logLevel)
+  const { DoubaoAdapter } = await import('../../vendor/src/doubao-adapter.js')
+  const { normalizePastedCookie } = await import('../../vendor/src/doubao-cookie.js')
+  const { claimDoubaoDailyCheckin, fetchDoubaoBalanceDetailed } = await import('../../vendor/src/doubao-credits.js')
+  const { probeDoubaoSession } = await import('../../vendor/src/doubao-signin.js')
+  const { parseDoubaoCredential, sessionIdFromCookie } = await import('../../vendor/src/doubao.js')
+
+  const adapter = new DoubaoAdapter({
+    credentialRef: credentialRef('DOUBAO_SESSION'),
+    accountPool: pool,
+    warn: (message: string) => gateway.logger.warn(message),
+    slots: async () => {
+      const accounts = (await pool.listAccounts('doubao')).filter((a) => a.enabled)
+      const out: { accountId: string; credential: NonNullable<ReturnType<typeof parseDoubaoCredential>> }[] = []
+      for (const account of accounts) {
+        const parsed = parseDoubaoCredential(gateway.credentials.get(account.credentialRef))
+        if (parsed?.cookie) out.push({ accountId: account.id, credential: parsed })
+      }
+      return out
+    },
+  })
+
+  return new GenericImpl({
+    id: 'doubao',
+    displayName: '豆包 (Doubao)',
+    capabilities: {
+      login: true, dailyCheckin: true, balance: true,
+      permanentLock: false, multiAccount: true, refresh: false,
+    },
+    adapter: adapter as LlmAdapter,
+    pool,
+    gateway,
+    loginImpl: async () => ({
+      loginUrl: '',
+      accountId: '',
+      completed: Promise.resolve({ ok: true }),
+      input: {
+        placeholder: '粘贴 www.doubao.com 请求头 cookie 或 Copy as cURL',
+        hint: '浏览器登录 https://www.doubao.com → F12 Network 选任意 doubao.com 请求 → '
+          + '复制请求头里的 cookie（或直接 Copy as cURL），必须包含 sessionid。同一 sessionid 自动更新原账号卡片。',
+      },
+    }),
+    submitLoginImpl: async ({ value }) => {
+      const cookie = normalizePastedCookie(value)
+      if (cookie.length === 0) {
+        return { ok: false, error: '没有收到 Cookie：请粘贴完整的 cookie 请求头或 Copy as cURL（形如 sessionid=…; ttwid=…）' }
+      }
+      const sessionid = sessionIdFromCookie(cookie)
+      if (sessionid === undefined) {
+        return { ok: false, error: '粘贴的 Cookie 里没有 sessionid（豆包靠它识别登录态），请确认已在 www.doubao.com 登录' }
+      }
+      const credential = { cookie, accountKey: sessionid }
+      const probe = await probeDoubaoSession(JSON.stringify(credential), {
+        log: (m) => gateway.logger.info(m),
+      })
+      if (probe.sessionOk === false) {
+        return {
+          ok: false,
+          error: `豆包认为这份 Cookie 已失效（${probe.code ?? '?'} ${probe.message ?? ''}），请重新登录复制`,
+        }
+      }
+
+      // 按 sessionid 判重：同一账号重新粘贴 Cookie 时覆盖既有凭据而不重复建卡。
+      for (const existing of await pool.listAccounts('doubao')) {
+        const prev = parseDoubaoCredential(gateway.credentials.get(existing.credentialRef))
+        const prevSid = prev?.accountKey || sessionIdFromCookie(prev?.cookie)
+        if (prevSid !== sessionid) continue
+        await gateway.credentials.set(existing.credentialRef, JSON.stringify(credential))
+        await pool.updateAccount(existing.id, { nickname: existing.nickname || '豆包账号', refreshable: false })
+        await adapter.refresh().catch(() => {})
+        gateway.logger.info(`豆包账号 ${existing.id} Cookie 已更新`)
+        return { ok: true }
+      }
+
+      const id = `doubao-${shortId()}`
+      const refName = `DOUBAO_ACCOUNT_${shortId().toUpperCase()}`
+      await gateway.credentials.set(refName, JSON.stringify(credential))
+      try {
+        await pool.addAccount({
+          id,
+          provider: 'doubao',
+          nickname: '豆包账号',
+          enabled: true,
+          credentialRef: refName,
+          refreshable: false,
+          createdAt: Date.now(),
+        })
+      } catch (error) {
+        gateway.credentials.delete(refName)
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+      await adapter.refresh().catch(() => {})
+      gateway.logger.info(`豆包账号 ${id} 已导入${probe.sessionOk === true ? '（探活通过）' : ''}`)
+      return { ok: true }
+    },
+    refreshModelsImpl: async () => {
+      await adapter.refresh()
+      const models = await adapter.listModels('doubao')
+      return { count: models.length }
+    },
+    refreshAll: async () => {
+      for (const account of (await pool.listAccounts('doubao')).filter((a) => a.enabled)) {
+        const raw = gateway.credentials.get(account.credentialRef)
+        if (raw === undefined) continue
+        const probe = await probeDoubaoSession(raw, { log: (m) => gateway.logger.info(m) })
+        if (probe.sessionOk === false) {
+          gateway.logger.warn(`[doubao] 账号 ${account.nickname} 登录态可能已失效：${probe.message ?? ''}`)
+        }
+      }
+    },
+    queryBalance: async () => {
+      const accounts = (await pool.listAccounts('doubao')).filter((a) => a.enabled)
+      if (accounts.length === 0) return undefined
+      let total = 0
+      const items: NonNullable<BalanceView['items']> = []
+      let got = false
+      for (const account of accounts) {
+        const cred = parseDoubaoCredential(gateway.credentials.get(account.credentialRef))
+        if (cred === undefined) continue
+        const res = await fetchDoubaoBalanceDetailed(cred, { log: (m) => gateway.logger.info(m) })
+        got = true
+        if (res.balance === null) {
+          items.push({ name: `${account.nickname}：${res.error ?? '查不到额度'}`, remain: 0, note: true })
+          continue
+        }
+        total += res.balance.total
+        for (const pkg of res.balance.packages) {
+          const suffix = pkg.expiryUnknown ? '（到期未知）' : ''
+          items.push({
+            name: `${account.nickname} · ${pkg.name}${suffix}`,
+            remain: pkg.remaining,
+            ...(typeof pkg.deductionEndTime === 'number' && pkg.deductionEndTime > 0
+              ? { expireAt: pkg.deductionEndTime }
+              : {}),
+          })
+        }
+      }
+      if (!got && items.length === 0) return undefined
+      return { total, unit: 'credits', items, at: Date.now() }
+    },
+    checkin: async () => {
+      const accounts = (await pool.listAccounts('doubao')).filter((a) => a.enabled)
+      if (accounts.length === 0) return { ok: false, status: 'unavailable', message: '没有已启用的豆包账号' }
+      let claimed = 0
+      let already = 0
+      let amount = 0
+      const notes: string[] = []
+      const failures: string[] = []
+      for (const account of accounts) {
+        const cred = parseDoubaoCredential(gateway.credentials.get(account.credentialRef))
+        if (cred === undefined) continue
+        const outcome = await claimDoubaoDailyCheckin(cred, { log: (m) => gateway.logger.info(m) })
+        if (outcome.kind === 'claimed') {
+          claimed += 1
+          amount += outcome.credit
+        } else if (outcome.kind === 'already-claimed') {
+          already += 1
+        } else if (outcome.kind === 'inactive') {
+          notes.push(`${account.nickname}: ${outcome.message}`)
+        } else {
+          failures.push(`${account.nickname}: ${outcome.message}`)
+        }
+      }
+      if (failures.length > 0 && claimed === 0 && already === 0) {
+        return { ok: false, status: 'failed', message: failures.join('；') }
+      }
+      if (notes.length > 0 && claimed === 0 && already === 0) {
+        return { ok: false, status: 'unavailable', message: notes.join('；') }
+      }
+      return {
+        ok: true,
+        status: claimed > 0 ? 'claimed' : 'already-claimed',
+        message: `领取 ${claimed} 个账号（+${amount}），${already} 个今日已签`
+          + (notes.length > 0 ? `；${notes.join('；')}` : ''),
+        ...(amount > 0 ? { amount } : {}),
+      }
+    },
+  })
+}
+
+// ───────────────────────── Today（国内版 / 国际版） ─────────────────────────
+
+/**
+ * **Today 渠道**（`today` 国内版 `todayai.cn` / `todayintl` 国际版 `today.ai`）。
+ *
+ * 两站代码完全同源，按传入 `TodayProduct` 隔离数据目录、凭据与模型列表。
+ */
+export async function createTodayProvider(
+  product: import('../../vendor/src/today-product.js').TodayProduct,
+  dataDir: string,
+  logLevel?: 'debug' | 'info' | 'warn' | 'error',
+): Promise<Provider> {
+  const { gateway, pool } = await makeBase(product.id, dataDir, logLevel)
+  const { TodayAuth } = await import('../../vendor/src/today-auth.js')
+  const { TodayAdapter, selectUsableTodaySlots } = await import('../../vendor/src/today-adapter.js')
+  const { fetchTodayBalanceDetailed } = await import('../../vendor/src/today-credits.js')
+  const {
+    TODAY_SESSION_COOKIE_NAME,
+    authenticateTodayCookie,
+    parseTodayCredential,
+    todayAccountSuffix,
+  } = await import('../../vendor/src/today.js')
+
+  const auth = new TodayAuth(gateway.ctx as never, { product })
+  const adapter = new TodayAdapter({
+    product,
+    accountPool: pool,
+    warn: (message: string) => gateway.logger.warn(message),
+    slots: async (modelId?: string) => selectUsableTodaySlots(
+      await pool.listAccounts(product.id),
+      async (refName) => gateway.credentials.get(refName),
+      product,
+      modelId,
+    ),
+    markLimited: async (accountId, modelId, resetAtMs) => {
+      await pool.updateModelRateLimit(accountId, modelId, resetAtMs)
+    },
+  })
+
+  return new GenericImpl({
+    id: product.id,
+    displayName: product.displayName,
+    capabilities: {
+      login: true, dailyCheckin: false, balance: true,
+      permanentLock: false, multiAccount: true, refresh: false,
+    },
+    adapter: adapter as LlmAdapter,
+    pool,
+    gateway,
+    loginImpl: async () => ({
+      loginUrl: '',
+      accountId: '',
+      completed: Promise.resolve({ ok: true }),
+      input: {
+        placeholder: `粘贴 ${product.appBase} 请求头 cookie 或 Copy as cURL`,
+        hint: `浏览器登录 ${product.appBase} → F12 Network 选任意请求 → `
+          + `复制 cookie 请求头或 Copy as cURL（必须包含 ${TODAY_SESSION_COOKIE_NAME}）。`,
+      },
+    }),
+    submitLoginImpl: async ({ value }) => {
+      let cred: Awaited<ReturnType<typeof authenticateTodayCookie>>
+      try {
+        cred = await authenticateTodayCookie(value, product)
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+      const nickname = cred.nickname ?? cred.email ?? product.displayName
+      for (const existing of await pool.listAccounts(product.id)) {
+        const prev = parseTodayCredential(gateway.credentials.get(existing.credentialRef), product.realm)
+        if (prev === undefined) continue
+        const sameId = cred.user_id !== undefined && prev.user_id === cred.user_id
+        const sameEmail = cred.email !== undefined && prev.email?.toLowerCase() === cred.email.toLowerCase()
+        const sameCookie = prev.cookie_raw === cred.cookie_raw
+        if (!sameId && !sameEmail && !sameCookie) continue
+        await gateway.credentials.set(existing.credentialRef, JSON.stringify({
+          ...cred,
+          nickname: existing.nickname || nickname,
+        }))
+        await adapter.refreshCatalog().catch(() => {})
+        gateway.logger.info(`${product.displayName} 账号 ${existing.id} Cookie 已更新`)
+        return { ok: true }
+      }
+
+      const suffix = todayAccountSuffix(cred)
+      const id = `${product.id}-${suffix}-${shortId().slice(0, 4)}`
+      const refName = `${product.refPrefix}_ACCOUNT_${suffix.toUpperCase()}_${shortId().slice(0, 4).toUpperCase()}`
+      await gateway.credentials.set(refName, JSON.stringify({ ...cred, nickname }))
+      try {
+        await pool.addAccount({
+          id,
+          provider: product.id,
+          nickname,
+          enabled: true,
+          credentialRef: refName,
+          refreshable: false,
+          createdAt: Date.now(),
+        })
+      } catch (error) {
+        gateway.credentials.delete(refName)
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+      await adapter.refreshCatalog().catch(() => {})
+      gateway.logger.info(`${product.displayName} 账号 ${id} 已导入`)
+      return { ok: true }
+    },
+    refreshModelsImpl: async () => {
+      await adapter.refreshCatalog()
+      const models = await adapter.listModels(product.id)
+      return { count: models.length }
+    },
+    refreshAll: async () => {
+      await auth.refreshAll(pool)
+    },
+    queryBalance: async () => {
+      const accounts = (await pool.listAccounts(product.id)).filter((a) => a.enabled)
+      if (accounts.length === 0) return undefined
+      const items: NonNullable<BalanceView['items']> = []
+      const totals: number[] = []
+      for (const account of accounts) {
+        const raw = gateway.credentials.get(account.credentialRef)
+        if (raw === undefined) continue
+        const res = await fetchTodayBalanceDetailed(product, raw)
+        if (res.balance === null) {
+          items.push({ name: `${account.nickname}：${res.error ?? '查不到余额'}`, remain: 0, note: true })
+          continue
+        }
+        totals.push(res.balance.total)
+        for (const pkg of res.balance.packages) {
+          items.push({
+            name: `${account.nickname} · ${pkg.name}`,
+            remain: pkg.remaining,
+            ...(typeof pkg.deductionEndTime === 'number' && pkg.deductionEndTime > 0
+              ? { expireAt: pkg.deductionEndTime }
+              : {}),
+          })
+        }
+      }
+      if (items.length === 0) return undefined
+      const avg = totals.length > 0
+        ? Math.round((totals.reduce((s, v) => s + v, 0) / totals.length) * 100) / 100
+        : 0
+      return { total: avg, unit: 'percent', items, at: Date.now() }
     },
   })
 }

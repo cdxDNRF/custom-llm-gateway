@@ -124,6 +124,123 @@ export type PermanentLockMap = Record<string, boolean>
 export type StrictManualOrderMap = Record<string, boolean>
 
 /**
+ * 单个 provider 的**积分分档窗口**覆盖值（天）。
+ *
+ * 两个字段**都可选**：只覆盖其中一个时，另一个仍回落环境变量/默认。
+ * 这与「清空某一项」在语义上一致 —— 读侧对 `undefined` 走下一级。
+ *
+ * ⚠️ `0` 是合法值（表示「关掉该档」），**不能**与 `undefined`（未覆盖）混淆：
+ * 前者是「用户明确要 0 天」，后者是「用户没设，用默认」。
+ */
+export interface CreditWindowSetting {
+  /** 「短期窗口」（≥ 此值算永久）。`undefined` = 回落下一级。 */
+  windowDays?: number
+  /** 「临期窗口」（< 此值算临期）。`undefined` = 回落下一级。 */
+  imminentDays?: number
+  /**
+   * ★★★ **临期档的积分下限**（2026-11-27 用户需求）。
+   *
+   * ## 用户原话
+   *
+   * > 「临期积分低于 20 就不再算临期了，归入短期……让一个帐号**提前切换**，
+   * >   防止它的短期积分被使用。」
+   *
+   * ## 语义
+   *
+   * 临期剩余 **≤ 该值** ⇒ 不再算临期 ⇒ **降级**按「短期」排队。
+   *
+   * ⚠️ **只改排队顺序，不浪费剩余积分**：轮到这个号时它那点临期照样先烧
+   *   （用户的第 6 条定案）。
+   * ⚠️ **`undefined` / 0 = 关闭** ⇒ 与加这个功能之前**逐字节相同**（零回归）。
+   * ⚠️ 与 `imminentDays` 是**并列 AND**：`距过期 < N 天` **且** `剩余 ≥ 阈值` 才算临期。
+   */
+  imminentFloor?: number
+  /**
+   * ★★★ **短期档的积分下限**（同上）。
+   *
+   * 短期剩余 **≤ 该值** ⇒ 不再算短期 ⇒ **降级**按「永久」排队。
+   *
+   * ⚠️ **锁定永久积分时**：降级链是 临期(低) → 短期(低) → **`none`**
+   *   （不去烧永久）—— 这是「锁定」的应有之义，见 `buddyBalanceTier` 的注释。
+   */
+  expiringFloor?: number
+  /** 子代理专属设置。`undefined` = 全部跟随主代理（与加这个功能之前**逐字节相同**）。 */
+  subagent?: SubagentRotationSetting
+}
+
+/**
+ * ★★★ **子代理起点策略**（2026-11-23）。
+ *
+ * | 值 | 语义 |
+ * |---|---|
+ * | `'follow'` | 与主代理用同一账号（**默认**，= 加本功能之前的行为）|
+ * | `'sequence'` | 在主代理起点**所在档位内**往后错开 |
+ * | `'reverse'` | 在同一档位内往前错开 |
+ * | `'hash'` | 按子代理 sessionId 稳定哈希到同档位内某账号（排除主代理）|
+ * | `'fixed'` | 恒定用 `fixedPosition` 那个账号（**绝对第一**，无视档位）|
+ *
+ * ⚠️⚠️ **前四种都只在「同一档位内」错开**：用户明确要求子代理也必须
+ * 遵守「临期 → 短期 → 永久」这条核心策略（2026-11-23 纠正过我第一版
+ * 把「倒序」理解成跨档位反转的错误）。
+ */
+export const SUBAGENT_START_MODES = ['follow', 'sequence', 'reverse', 'hash', 'fixed'] as const
+
+/** 子代理起点策略（见 {@link SUBAGENT_START_MODES}）。 */
+export type SubagentStartMode = typeof SUBAGENT_START_MODES[number]
+
+/** 判据 {@link SubagentStartMode}（唯一真源，UI 与端点共用）。 */
+export function isSubagentStartMode(value: unknown): value is SubagentStartMode {
+  return typeof value === 'string'
+    && (SUBAGENT_START_MODES as readonly string[]).includes(value)
+}
+
+/**
+ * ★★★ **子代理专属设置**（2026-11-23）。
+ *
+ * ## 为什么挂在 {@link CreditWindowSetting} 里
+ *
+ * 用户的原话是「在档次窗口中增加设置」。它俩都回答同一个问题 ——
+ * 「这一档积分该给谁用」，只是主代理与子代理分开回答。
+ *
+ * ⚠️ **刻意不另开一张顶层表**：那会让 `sanitizeCreditWindows` 的「整条丢弃」
+ * 规则（两字段都空则删键）与子代理设置打架 —— 一个 provider 只配了子代理、
+ * 没配窗口天数时，条目会被整条丢掉。
+ */
+export interface SubagentRotationSetting {
+  /** 起点策略。 */
+  startMode?: SubagentStartMode
+  /**
+   * `startMode === 'fixed'` 时使用的账号位次（1-based，与
+   * `PreferredRotationEntry.position` 同口径）。
+   *
+   * ⚠️ 语义是**绝对第一**（无视档位）：该号还有任何可用积分就一直用它。
+   * 「不可用」的判据与主代理一致 ——
+   * `buddyTierUsable(buddyBalanceTier(a, { allowPermanent }))`：即
+   * 「锁定永久时只剩永久积分」算不可用，**未锁定时只剩永久积分仍可用**。
+   */
+  fixedPosition?: number
+  /**
+   * 子代理使用的模型 id（**本 provider 内**）。
+   *
+   * ⚠️ 只接受该渠道**已启用**的模型（用户 2026-11-23 要求）。
+   * 为什么必须同 provider：`agent.model.select()` 换 provider 会让
+   * `resolveCredential` 的 provider 假设失效（选号 / 计费 / 目录全部错位）。
+   */
+  model?: string
+  /** 子代理的思考强度 id（模型声明的 `efforts` 之一）。`undefined` = 渠道默认最高档。 */
+  reasoningEffort?: string
+}
+
+/**
+ * per-provider 的分档窗口覆盖表：provider id → {@link CreditWindowSetting}。
+ *
+ * ⚠️ **稀疏表**：未设置的 provider 不出现（不是写空对象）。
+ * ⚠️ 条目本身若两个字段都 `undefined`，`sanitizeCreditWindows` 会**丢掉整个条目**
+ *    （否则会留下永不消费的噪音键）。
+ */
+export type CreditWindowMap = Record<string, CreditWindowSetting>
+
+/**
  * 「轮换起点」的会话级偏好：provider → (sessionId → 账号 id)。
  *
  * ## ⚠️ 为什么是两层稀疏表（provider 再 session）
@@ -173,19 +290,76 @@ export type StrictManualOrderMap = Record<string, boolean>
  * 换算成位次需要账号池，而 `sanitizePreferredRotation` 是**纯函数**看不到池
  * ⇒ 换算在 `AccountPool.preferredRotationFor` 里做（见那里的注释）。
  */
-export type PreferredRotationEntry =
-  | { position: number, at: number }
-  | { accountId: string, at: number }
+/**
+ * 「轮换起点」选定那一刻，该账号**所在的积分档位**（S6，2026-11-20 新增）。
+ *
+ * ## 为什么必须存快照而不是实时算
+ *
+ * 用户需求：「起点临期已耗尽、但还有短期/永久时，不再排第一，回归默认策略顺序」
+ *
+ * 判据是「**起点当前档位 == 用户选定它时的档位** ⇒ 才占首位」。
+ * 若实时算（拿当前档位和当前档位比）**恒成立** ⇒ 那个 bug 依旧存在。
+ * ⇒ 必须把「选它那一刻的档位」落盘。
+ *
+ * ⚠️ 档位只会**下降**（临期 → 短期 → 永久 → none），不会上升
+ * （除非用户又充了积分），故「当前 < 选定时」就等于「那一档已烧完」。
+ */
+export type RotationStartTier = 'imminent' | 'expiring' | 'permanent'
+
+/** {@link RotationStartTier} 的全部合法取值（校验用，避免手写枚举漂移）。 */
+export const ROTATION_START_TIERS: readonly RotationStartTier[] = Object.freeze([
+  'imminent',
+  'expiring',
+  'permanent',
+])
+
+/** 判定任意值是否是合法档位（`sanitize` 与 RPC 校验共用同一份）。 */
+export function isRotationStartTier(value: unknown): value is RotationStartTier {
+  return typeof value === 'string' && (ROTATION_START_TIERS as readonly string[]).includes(value)
+}
+
+/**
+ * 「轮换起点」的设置条目。
+ *
+ * ## ⚠️⚠️ 2026-11-20：**只剩一种形态**（旧格式一律丢弃）
+ *
+ * 用户决定：「做成最彻底的方法，清除已选的起点，回归默认，等用户重新选
+ * 就可以生效新的」。
+ *
+ * ## 历史（已删除的两种格式）
+ *
+ * | 旧形态 | 来源 | 现在 |
+ * |---|---|---|
+ * | 裸字符串 `"accountId"` | 本功能最早那一版 | **丢弃** |
+ * | `{ accountId, at }` | 早期版本 | **丢弃** |
+ * | `{ position, at }`（无档位）| S5 版 | **丢弃** |
+ *
+ * ⇒ 只剩 `{ position, at, tierAtSelection }`，且 **`tierAtSelection` 必填**。
+ *
+ * ## 为什么必须删干净（而不是「保留但回落」）
+ *
+ * 无档位快照的起点无法判断「用户当初想烧哪一档」，任何回落都只能是猜测：
+ * - 回落 S5（起点绝对第一）⇒ **bug 依旧**（临期烧完继续烧自己的短期）；
+ * - 回落「已降档」⇒ 起点失去优先权但界面还显示它被选中（显示与行为分叉）。
+ *
+ * ⇒ 两者都不可接受，故**清除**：用户重新选一次即写入带快照的条目。
+ *
+ * ⚠️ 降级安全：旧版本代码读新条目时认 `position` 字段即可正常工作
+ * （它不认第三个字段，会忽略）⇒ 降级不会崩，只是 S6 语义失效。
+ */
+export interface PreferredRotationEntry {
+  /** 账号在**启用账号池序**中的位次（1-based）。 */
+  position: number
+  /** 写入时刻（淘汰按它排序）。 */
+  at: number
   /**
-   * ⚠️ **最老格式**（本功能最早那版，无 `at`）。
+   * **选定那一刻该账号的积分档位**（S6 核心）。
    *
-   * `sanitizePreferredRotation` **原样保留**它（不转换）—— 因为 historically
-   * 它是直接当 accountId 用的。故消费方（`AccountPool.preferredRotationFor`）
-   * 必须自己判 `typeof entry === 'string'`。
-   *
-   * ⚠️ 若在类型里漏掉这一支，in 运算符会在运行时抛 `TypeError`（真实缺陷）。
+   * ⚠️ **必填**：没有它的条目会被 `sanitizePreferredRotation` 丢弃。
+   * 为什么必须存快照而不是实时算 —— 见 {@link RotationStartTier}。
    */
-  | string
+  tierAtSelection: RotationStartTier
+}
 export type PreferredRotationMap = Record<string, Record<string, PreferredRotationEntry>>
 
 /**
@@ -215,36 +389,42 @@ export function sanitizePreferredRotation(raw: unknown): PreferredRotationMap {
     for (const [sessionId, entry] of Object.entries(sessions as Record<string, unknown>)) {
       if (sessionId.length === 0) continue
       /**
-       * ⚠️ **三种历史形态都要认**（任一丢弃都是「静默丢用户数据」）：
+       * ## ⚠️⚠️ 2026-11-20：**旧格式一律丢弃**（用户决定「最彻底」）
        *
-       * | 形态 | 来源 |
+       * 用户原话：「做成最彻底的方法就行，清除已选的起点，回归默认，
+       * 等用户重新选就可以生效新的」
+       *
+       * | 形态 | 处理 |
        * |---|---|
-       * | 裸字符串 ``"accountId"`` | 本功能最早那一版（无 ``at``） |
-       * | ``{ accountId, at }`` | 早期版本 |
-       * | ``{ position, at }`` | **本版起** |
+       * | 裸字符串 `"accountId"`（最老）| **丢弃** |
+       * | `{ accountId, at }`（早期）| **丢弃** |
+       * | `{ position, at }` 无档位（S5）| **丢弃** |
+       * | `{ position, at, tierAtSelection }`（本版）| **保留** |
        *
-       * ⚠️ 裸字符串补 ``at = 0``（= 最旧，淘汰时最先丢，符合直觉）。
+       * ## 为什么丢弃而不是转换
+       *
+       * 前两种没有 `position`，换算成位次需要账号池，而本函数是**纯函数**
+       * 看不到池；第三种虽有位次但**没有档位快照**，无法判断「用户当初想烧
+       * 哪一档」—— 任何回落都只能是猜测，而两种猜测都不可接受
+       *（详见 `PreferredRotationEntry` 的注释）。
+       *
+       * ⇒ 丢弃后回落「默认起点」，用户重选一次即写入完整条目。
+       *
+       * ⚠️ 这个清除是**持久的**：本函数在读写两侧都跑（`ensureLoaded` 与
+       * `queueStoreSave`），下次写盘旧条目就物理消失。
        */
-      if (typeof entry === 'string') {
-        if (entry.length === 0) continue
-        clean[sessionId] = { accountId: entry, at: 0 }
-        continue
-      }
       if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
       const record = entry as Record<string, unknown>
       const at = record.at
       // ``at`` 必须是非负有限数（淘汰要按它排序）
       if (typeof at !== 'number' || !Number.isFinite(at) || at < 0) continue
-      // ⚠️ 新格式优先认 ``position``；位次必须是正整数（1-based）
+      // ⚠️ 位次必须是正整数（1-based）
       const position = record.position
-      if (typeof position === 'number' && Number.isInteger(position) && position >= 1) {
-        clean[sessionId] = { position, at }
-        continue
-      }
-      // 旧格式 ``{ accountId, at }`` —— 保留（换算成位次需要账号池，本层看不到）
-      const accountId = record.accountId
-      if (typeof accountId !== 'string' || accountId.length === 0) continue
-      clean[sessionId] = { accountId, at }
+      if (typeof position !== 'number' || !Number.isInteger(position) || position < 1) continue
+      // ★ 档位快照必须存在且合法 —— 缺了就是旧格式，整条丢弃
+      const tierRaw = record.tierAtSelection
+      if (!isRotationStartTier(tierRaw)) continue
+      clean[sessionId] = { position, at, tierAtSelection: tierRaw }
     }
     if (Object.keys(clean).length === 0) continue
     // ⚠️ 淘汰放在**读取侧**也做一次：老文档（超上限）读进来时就收敛，
@@ -453,6 +633,38 @@ export interface JetHubState {
    */
   strictManualOrder?: StrictManualOrderMap
   /**
+   * **per-provider 的积分分档窗口**（{@link CreditWindowMap}）：
+   * provider id → `{ windowDays, imminentDays }`。
+   *
+   * 语义：覆盖该渠道的「短期窗口」（≥ 此值算永久）与「临期窗口」（< 此值算临期）。
+   * **只对当前 provider 生效**，与全局环境变量互不干扰。
+   *
+   * ## 优先级（三级，高 → 低）
+   *
+   * ```
+   * 本表的值  >  环境变量（DSH_BUDDY_EXPIRING_WINDOW_DAYS / DSH_BUDDY_IMMINENT_WINDOW_DAYS）  >  内置默认（15 / 5）
+   * ```
+   *
+   * ⚠️ **缺键 = 回落环境变量/默认**（老用户升级后行为**逐字节一致**）。
+   * ⚠️ 两个字段**都可选**：只设一个也合法（另一个回落下一级）。
+   * ⚠️ `0` 是**合法值**（关掉该档），所以「清空」必须**删键**而不是写 `0`/`null`。
+   * ⚠️ 之所以住在这里而不是独立文件：与 `strictManualOrder` 同级、同样是
+   *    「可逆且方向保守」的设置 —— 老版本整体重写 `state.json` 时丢键会回到
+   *    默认窗口，用户再设一次即可，不会静默改变选号结果。
+   */
+  creditWindows?: CreditWindowMap
+  /**
+   * ★ 子代理分配表：provider → sessionId → 分配记录（2026-11-23）。
+   *
+   * ⚠️ **必须持久化**：插件重启后收不到已发过的 `subagent/start` 事件，
+   * 若不落盘，正在跑的子代理会退化成「用主代理起点」——
+   * 用户会看到「子代理突然开始烧主代理的号」。
+   *
+   * ⚠️ 与 `preferredRotation` 分开存：那张表是**用户显式选择**
+   *（会话级、可长期保留），这张是**运行时分配**（子代理级、高频、有淘汰上限）。
+   */
+  subagentAssignments?: Record<string, Record<string, unknown>>
+  /**
    * 「面板入口」：Jet Hub 的**唯一**入口位置（{@link PanelEntry}）。
    *
    * 两个取值**严格互斥**，任一时刻只有一个入口存在：
@@ -637,9 +849,15 @@ export const jetHubSchema = Schema.object({
   // ⚠️ 绝不能写成 `Schema.boolean().default(false)` —— 它是**按 provider 的稀疏表**，
   //   不是全局布尔；写成布尔会把「只给某一家开」这件事从数据形状上抹掉。
   strictManualOrder: Schema.dict(Schema.any()).default({}),
+  // per-provider 分档窗口：**默认空表** = 全部回落环境变量/默认（升级前行为）。
+  // ⚠️ 与 strictManualOrder 同款：schema 只保证「是个 dict」，合法性归 sanitizeCreditWindows。
+  creditWindows: Schema.dict(Schema.any()).default({}),
   // 「轮换起点」：**默认空表** = 升级前行为。schema 只负责类型，合法性由
   // sanitizePreferredRotation 读写两侧统一判（与上一行同款）。
   preferredRotation: Schema.dict(Schema.any()).default({}),
+  // 子代理分配表：**默认空表** = 没有已分配的子代理（升级前行为）。
+  // ⚠️ 与 creditWindows 同款：schema 只保证「是个 dict」，合法性归 sanitizeSubagentAssignmentsOf。
+  subagentAssignments: Schema.dict(Schema.any()).default({}),
   // 缺键 = 「仅侧栏」（升级前的默认就是显示那一行；改掉是显式动作）。
   // ⚠️ 用 `Schema.string()` 而不是 `Schema.union([...])`：schema 只负责类型，
   // 取值合法性由 `sanitizePanelEntry` 在**读写两侧**统一判（老契约后端不经过
@@ -756,6 +974,168 @@ export function sanitizeStrictManualOrder(raw: unknown): StrictManualOrderMap {
     if (flag === true) result[provider] = true
   }
   return result
+}
+
+/**
+ * 归一化 per-provider 的分档窗口覆盖表（{@link JetHubState.creditWindows}）。
+ *
+ * ## 判据（逐条都是「宁可回落默认，也不接受脏值」）
+ *
+ * | 输入 | 结果 |
+ * |---|---|
+ * | 非对象 / `null` / 数组 | **空表**（= 全部回落环境变量/默认）|
+ * | provider id 为空串 | 丢弃该条 |
+ * | 条目不是对象 / 是数组 | 丢弃该条 |
+ * | 字段不是**有限非负数字** | 丢弃该字段（回落下一级）|
+ * | 两个字段都无效 | **丢弃整个条目**（不留空对象噪音键）|
+ * | 合法值（含 `0`）| 保留 |
+ *
+ * ⚠️⚠️ **`0` 必须保留**：它是「关掉该档」的合法值（`DSH_BUDDY_IMMINENT_WINDOW_DAYS=0`
+ * 就是关掉临期档）。用 `if (value)` 判会把 `0` 当假值丢掉 ——
+ * 后果是用户设了 0 却静默变回默认 5 天，且**没有任何提示**。
+ *
+ * ⚠️ **不接受数字字符串**（`'7'`）：`state.json` 是可被用户手改的文件，
+ * 而 `'7'` 这类脏值若被接受，写入侧（写 number）与读取侧（可能写 string）
+ * 会形成两种类型，后续 `days * DAY_MS` 在字符串上会得到 `NaN` 或字符串拼接。
+ * ⇒ 一律要求 `typeof === 'number'`。
+ *
+ * ⚠️ 不接受 `Infinity` / `NaN`（`Number.isFinite` 挡住）：
+ * `Infinity` 会让「永久」档永远为空（一切都被判成临期/短期），
+ * 而 `NaN` 会让分桶全落 `unknownExpiry`。两者都是静默的错误形态。
+ *
+ * ⚠️ 上下界不在这里钳制（`windowDays` 的上限、`imminentDays <= windowDays` 的
+ * 嵌套约束）—— 那些是**业务语义**，归 `resolveCreditWindow`
+ * （全仓唯一钳制点）。本函数只管「形状与类型是否可信」。
+ */
+/**
+ * ⚠️ **归一化「子代理分配表」**（{@link JetHubState.subagentAssignments}）。
+ *
+ * ## 为什么在 store 侧再包一层
+ *
+ * 真正的逐条校验在 `subagent-rotation.ts` 的 `sanitizeSubagentAssignments`
+ *（**只处理单个 provider 的表**）。这里只做两件事：
+ *
+ * 1. 逐 provider 展开；
+ * 2. **丢弃空表**（否则会留下永不消费的 provider 噪音键）。
+ *
+ * ## ⚠️ 为什么不能直接用 `subagent-rotation` 的同名函数
+ *
+ * 那个函数的签名是 `(raw) => SubagentAssignmentMap`（单 provider），
+ * 而 `JetHubState.subagentAssignments` 是 `Record<provider, SubagentAssignmentMap>`
+ * —— 两层结构。混用会让「provider 层」被当成「sessionId 层」解析，
+ * 结果是**全部丢失且零报错**（这正是本字段在 PR 上一版「写了但读不回」的同型问题）。
+ *
+ * ⚠️ **本文件不 import 运行时代码**（`account-pool.ts` 里已有同义的
+ * `sanitizeSubagentAssignmentMapOf`）—— 两处都调 `subagent-rotation` 的同一个
+ * 子级函数，**判据只有一份**。
+ */
+function sanitizeSubagentAssignmentsOf(raw: unknown): Record<string, Record<string, unknown>> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {}
+  const result: Record<string, Record<string, unknown>> = {}
+  for (const [provider, table] of Object.entries(raw as Record<string, unknown>)) {
+    if (provider.length === 0) continue
+    if (typeof table !== 'object' || table === null || Array.isArray(table)) continue
+    /**
+     * ⚠️ 与 `account-pool.ts` 的 `sanitizeSubagentAssignmentMapOf` **同纪律**：
+     * 空表丢弃（不留噪音键）。
+     */
+    const entries = Object.entries(table as Record<string, unknown>)
+    if (entries.length === 0) continue
+    result[provider] = table as Record<string, unknown>
+  }
+  return result
+}
+
+export function sanitizeCreditWindows(raw: unknown): CreditWindowMap {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {}
+  const result: CreditWindowMap = {}
+  /** 只接受有限非负数字；其余（含数字字符串、`NaN`、`Infinity`、负数）一律 undefined。 */
+  const readDays = (value: unknown): number | undefined => {
+    if (typeof value !== 'number') return undefined
+    if (!Number.isFinite(value) || value < 0) return undefined
+    return value
+  }
+  for (const [provider, entry] of Object.entries(raw as Record<string, unknown>)) {
+    if (provider.length === 0) continue
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
+    const source = entry as Record<string, unknown>
+    const windowDays = readDays(source.windowDays)
+    const imminentDays = readDays(source.imminentDays)
+    /**
+     * ★ 积分阈值（2026-11-27）。与窗口天数**同一套 sanitize**（只接受有限非负数）。
+     *
+     * ⚠️ 阈值 `0` 与 `undefined` 在**选号语义上等价**（都是「关闭」，见
+     * `buddyBalanceTier` 的 `> floor` 判据）—— 但**存储上不合并**：
+     * 用户输 `0` 就当 `0` 存，读回来仍是 `0`，面板显示的是他输的值。
+     * 若这里把 0 归一成 undefined，用户会看到「我输的 0 变成空白」。
+     */
+    const imminentFloor = readDays(source.imminentFloor)
+    const expiringFloor = readDays(source.expiringFloor)
+    const subagent = sanitizeSubagentRotation(source.subagent)
+    /**
+     * ⚠️ 全都没读到 ⇒ 整条丢弃（空对象会留下永不消费的噪音键）。
+     *
+     * ⚠️ **`subagent` 必须参与这条判据**：只配了子代理、没配窗口天数的 provider
+     * 若被整条丢掉，用户的子代理设置会**静默消失**（下次读回是默认值）。
+     * ⚠️ **两个阈值也必须参与**：只配了阈值、没配窗口天数的 provider
+     * （合法的用法 —— 用默认窗口 + 自定义下限）若被丢掉，阈值会静默失效。
+     */
+    if (
+      windowDays === undefined && imminentDays === undefined
+      && imminentFloor === undefined && expiringFloor === undefined
+      && subagent === undefined
+    ) continue
+    result[provider] = {
+      ...(windowDays === undefined ? {} : { windowDays }),
+      ...(imminentDays === undefined ? {} : { imminentDays }),
+      ...(imminentFloor === undefined ? {} : { imminentFloor }),
+      ...(expiringFloor === undefined ? {} : { expiringFloor }),
+      ...(subagent === undefined ? {} : { subagent }),
+    }
+  }
+  return result
+}
+
+/**
+ * 归一化 {@link SubagentRotationSetting}。
+ *
+ * ## 纪律：宁丢弃，不猜
+ *
+ * 与 {@link sanitizePreferredRotation} 同一取向 —— 脏数据一律**丢字段**而不是
+ * 回落到某个看起来合理的猜测。理由：这些值直接决定「烧哪个号的积分」，
+ * 猜错会**静默消耗用户没打算用的账号**。
+ *
+ * @returns `undefined` = 没有任何有效字段（调用方据此决定是否保留整条）
+ */
+export function sanitizeSubagentRotation(raw: unknown): SubagentRotationSetting | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
+  const source = raw as Record<string, unknown>
+
+  const mode = isSubagentStartMode(source.startMode) ? source.startMode : undefined
+  /** 没有合法模式 ⇒ 整块无意义（其余字段都依附于某个模式）。 */
+  if (mode === undefined) return undefined
+
+  const readPosition = (value: unknown): number | undefined =>
+    typeof value === 'number' && Number.isInteger(value) && value >= 1 ? value : undefined
+  const readText = (value: unknown): string | undefined =>
+    typeof value === 'string' && value.length > 0 && value.length <= 200 ? value : undefined
+
+  const fixedPosition = readPosition(source.fixedPosition)
+  /**
+   * ⚠️ `fixed` 模式**必须有位次**，否则它等价于「不指定」—— 那就不是 fixed 了。
+   * 丢掉整个模式（回落 follow）比保留一个无目标的 fixed 更安全。
+   */
+  if (mode === 'fixed' && fixedPosition === undefined) return undefined
+
+  const model = readText(source.model)
+  const reasoningEffort = readText(source.reasoningEffort)
+
+  return {
+    startMode: mode,
+    ...(fixedPosition === undefined ? {} : { fixedPosition }),
+    ...(model === undefined ? {} : { model }),
+    ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+  }
 }
 
 /**
@@ -1411,6 +1791,8 @@ class SettingsStore implements JetHubStore {
         nativeWebSearchEnabled?: unknown
         sessionBalanceEnabled?: unknown
         strictManualOrder?: unknown
+        creditWindows?: unknown
+        subagentAssignments?: unknown
         preferredRotation?: unknown
         // ⚠️ 老键，只为迁移而读（新文档不再写它）：见 sanitizePanelEntry 的第二参。
         sidebarEntryEnabled?: unknown
@@ -1443,6 +1825,10 @@ class SettingsStore implements JetHubStore {
       sessionBalanceEnabled: sanitizeSessionBalanceEnabled(value.sessionBalanceEnabled),
       // 老文档没这个键 → 空表（= 全部走余额分档，升级前行为）。
       strictManualOrder: sanitizeStrictManualOrder(value.strictManualOrder),
+      // 老文档没这个键 → 空表（= 全部回落环境变量/默认）。
+      creditWindows: sanitizeCreditWindows(value.creditWindows),
+      // 老文档没这个键 → 空表（= 没有已分配的子代理，与升级前行为一致）。
+      subagentAssignments: sanitizeSubagentAssignmentsOf(value.subagentAssignments),
       preferredRotation: sanitizePreferredRotation(value.preferredRotation),
       // 老文档没新键 → 按老布尔迁移（只有明确 false 才是「仅设置页」）；两者都没有 → 仅侧栏。
       panelEntry: sanitizePanelEntry(value.panelEntry, value.sidebarEntryEnabled),
@@ -1506,6 +1892,8 @@ class SettingsStore implements JetHubStore {
       //    症状极难归因：用户只会看到「拖拽又不灵了」，而面板序号还停在 1。
       //    过一遍 sanitize：入参可能来自任何调用方，脏值不该被写进文档。
       strictManualOrder: sanitizeStrictManualOrder(state.strictManualOrder),
+      creditWindows: sanitizeCreditWindows(state.creditWindows),
+      subagentAssignments: sanitizeSubagentAssignmentsOf(state.subagentAssignments),
       preferredRotation: sanitizePreferredRotation(state.preferredRotation),
       // ⚠️ **必须带上本键**（与 `nativeWebSearchEnabled` 同因，是同一个
       //    `replace` 整体替换陷阱的第二个受害者）：漏键会让用户改过的
@@ -1635,6 +2023,17 @@ const REF_PREFIX_TO_PROVIDER: ReadonlyArray<readonly [string, string]> = [
   //    漏加 = 国际站账号在 `state.json` 缺失时**静默消失**（凭据还在
   //    `.credentials.yaml` 里，只是索引建不出来，用户只能重新登录）。
   ['MONKEYCODEINTL', 'monkeycodeintl'],
+  // ⚠️ AgnesCode 两站（2026-11-19，本 fork 独有）：同款坑第 N 次。
+  //    漏加 = 该站账号在 `state.json` 缺失时**静默消失**（凭据还在
+  //    `.credentials.yaml` 里，只是索引建不出来，用户只能重新导入登录态）。
+  //    ⚠️ 两者是**超串关系**（`AGNESCODEINTL` 以 `AGNESCODE` 开头），顺序由
+  //    `ACCOUNT_REF_RE` 内部的**长度降序排序**保证，与本数组书写顺序无关。
+  //    ⚠️ 前缀必须与 `account.create` 生成的
+  //    `${provider.toUpperCase()}_ACCOUNT_${suffix}` 逐字对上。
+  ['AGNESCODE', 'agnescode'],
+  ['AGNESCODEINTL', 'agnescodeintl'],
+  ['TODAY', 'today'],
+  ['TODAYINTL', 'todayintl'],
   // ⚠️ 百智云（`BAIZHI_ACCOUNT_*`，2026-11-02）：与 MONKEYCODE 系列**无前缀关系**，
   //    但同样必须登记 —— 漏了它，`state.json` 里的账号列表损坏/缺失时，
   //    从凭据 ref 反推 provider 会失败 ⇒ 账号在重启后**静默消失**。
@@ -1866,6 +2265,8 @@ class FileStore implements JetHubStore {
         nativeWebSearchEnabled?: unknown
         sessionBalanceEnabled?: unknown
         strictManualOrder?: unknown
+        creditWindows?: unknown
+        subagentAssignments?: unknown
         preferredRotation?: unknown
         // ⚠️ 老键，只为迁移而读（新文档不再写它）：见 sanitizePanelEntry 的第二参。
         sidebarEntryEnabled?: unknown
@@ -1896,6 +2297,10 @@ class FileStore implements JetHubStore {
         sessionBalanceEnabled: sanitizeSessionBalanceEnabled(value.sessionBalanceEnabled),
         // 老文档没这个键 → 空表（= 全部走余额分档，与升级前行为一致）。
         strictManualOrder: sanitizeStrictManualOrder(value.strictManualOrder),
+        // 老文档没这个键 → 空表（= 全部回落环境变量/默认）。
+        creditWindows: sanitizeCreditWindows(value.creditWindows),
+        // 老文档没这个键 → 空表（= 没有已分配的子代理，与升级前行为一致）。
+        subagentAssignments: sanitizeSubagentAssignmentsOf(value.subagentAssignments),
         preferredRotation: sanitizePreferredRotation(value.preferredRotation),
         // 老文档没新键 → 按老布尔迁移（与 `SettingsStore` 同一判据）；两者都没有 → 仅侧栏。
         panelEntry: sanitizePanelEntry(value.panelEntry, value.sidebarEntryEnabled),
@@ -2001,6 +2406,9 @@ class FileStore implements JetHubStore {
         sessionBalanceEnabled: true,
         // 同上：恢复出的文档不含严格手动顺序信息 → 空表（与全新安装一致）。
         strictManualOrder: {},
+        creditWindows: {},
+        // 同上：账号文件里没有子代理分配 → 空表（与全新安装一致）。
+        subagentAssignments: {},
         preferredRotation: {},
         // 同上：恢复出的文档不含面板入口信息 → 默认「仅侧栏」（与全新安装一致）。
         panelEntry: DEFAULT_PANEL_ENTRY,

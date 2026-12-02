@@ -48,15 +48,27 @@ export interface CreditsCapability {
    * 能否每日签到领取（决定是否渲染「一键领取积分」）。
    *
    * ⚠️ **省略 = false**，且「省略」是有语义的、不是偷懒 —— 它表示
-   * 「该渠道**没有可调用的签到端点**」。目前只有 `raccoon` 这样登记：
-   * 实测「每日 300 积分」是**服务端按日自动发放**的（账单
-   * `biz_type: 'daily_grant'`），根本没有签到接口可调；
+   * 「该渠道**没有可调用的签到端点**」。
+   *
+   * ⚠️⚠️ **本表当前唯一省略它的渠道是 `marvis`**（`credits: { balance: true }`，
+   * 见该条目）—— 它的理由是「令牌额度由服务端每日发放，没有手动领取动作」。
+   * 其余不支持的渠道都写了**显式** `dailyCheckin: false`（例如 `cline`），
+   * 支持的都是**显式** `dailyCheckin: true`（随实测变化，别在这里写死名单）。
+   *
+   * ⚠️ 这条注释曾经写错过（PR #88 初版说「`cline` / `workbuddy`（国际版）这样
+   * 登记」）—— 当时 `cline` 已是显式 `false`、`workbuddy` 已是显式 `true`，
+   * 三处文字零处与代码相符（对抗审计 F6）。写这类「谁是这样登记的」句子时，
+   * **必须回表逐个核**，别凭记忆。
+   *
    * 若强行写成 `dailyCheckin: false` 也能跑，但那样就**看不出作者是否想过**
-   *（「忘了登记」与「确认没有端点」会长得一模一样）。故这里**刻意允许省略**，
-   * 让 raccoon 那条的 `credits` 保持「缺失即缺失」。
+   *（「忘了登记」与「确认没有端点」会长得一模一样）。故这里**刻意允许省略**。
    *
    * ⚠️ 判据一律是 `=== true`（见客户端 `supportsDailyCheckin`），
    * 故 `undefined` 与 `false` 行为**完全一致**，省略不会引入任何功能差异。
+   *
+   * ⚠️⚠️ **不要照抄「某渠道没有签到端点」的历史结论**：raccoon 那条曾在
+   * 2026-11-15 被真实账号推翻（触发器在**办公端** `setting_info`，不在 points
+   * 前缀下）。判「有没有端点」必须按**协议面**逐个探，别只翻一个前缀就下结论。
    */
   readonly dailyCheckin?: boolean
   /** 是否有**一次性**新手/登录奖励（Loomy 新手任务 / raccoon 登录奖励）。 */
@@ -71,7 +83,8 @@ export interface CreditsCapability {
  * ⚠️ **可选项的默认语义不统一，这是刻意的**（照搬既有各表的约定，见各字段注释）：
  * - `credits.balance` **必填**（无默认，强制想清楚）；
  * - `credits.dailyCheckin` **可省略，省略 = false** —— 但省略承载语义
- *   「该渠道没有可调用的签到端点」（目前只有 raccoon 如此，见该字段注释）；
+ *   「该渠道没有可调用的签到端点」（本表**唯一**省略它的是 `marvis`；
+ *   `cline` 是显式 `false`、支持签到的各家是显式 `true`，见该字段注释）；
  * - `rateLimit` 省略 = **true**（限流按钮是既有 UI，默认关闭会让新 provider
  *   凭空少按钮 —— 可见的功能回退）；
  * - `accountTest` / `permanentLock` / `creditPackages` / `autoCheckinExcluded`
@@ -235,8 +248,16 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     label: 'WorkBuddy (国际版)',
     displayName: 'WorkBuddy (国际版)',
     logoClass: 'workbuddy',
-    // ⚠️ 国际版后端**没有**签到接口（内核里只有 `get-dosage-notify` 用量通知）。
-    credits: { balance: true, dailyCheckin: false },
+    /**
+     * ⚠️ 2026-11-15 更正为 `dailyCheckin: true`。
+     *
+     * 原先写 `false` 的依据是「内核里没有 `checkin-*` 字面量」—— 但签到端点是
+     * **前端**直接调的，内核里从来不会有。国际版与国内版端点逐字同形，只是
+     * baseURL 不同（实证见 `docs/agent-notes/providers-workbuddy-intl-checkin.md`）。
+     * ⚠️ 这一格是**客户端「一键签到」按钮的开关**（客户端能力表从本表派生）：
+     * 置 `true` 才会渲染按钮，置 `false` 时后端能力再全也点不到。
+     */
+    credits: { balance: true, dailyCheckin: true },
     creditPackages: true,
     permanentLock: true,
     usesExpiryWindow: true,
@@ -389,11 +410,14 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     label: 'Raccoon (商汤)',
     displayName: 'Raccoon (商汤)',
     logoClass: 'raccoon',
-    // ⚠️ 不登记 `dailyCheckin`，且**这不是遗漏**：实测「每日 300 积分」是服务端
-    //    按日自动发放的（账单 `biz_type: 'daily_grant'`），**没有可调用的签到端点**。
-    //    登记它会让用户每次点击都必然失败。
+    // ⚠️ `dailyCheckin: true`（2026-11-15 真实账号复验后登记）。
+    //    旧注释「每日 300 由服务端自动发放、没有可调用的签到端点」是**误判** ——
+    //    那次只翻了 `/points/v1|v2`（`sign_in` / `check_in` / `daily` 确实全 404），
+    //    漏了**办公端**的 `GET /api/web/office/v3/setting_info`：带桌面端身份头
+    //    访问一次即按天幂等结算当日每日积分（3 个真实账号实测各 +300）。
+    //    实现在 `raccoon-credits.ts` 的 `claimRaccoonDailyCheckin`。
     //    `onboardingTasks` 是 3000 分的**幂等一次性**桌面端登录奖励。
-    credits: { balance: true, onboardingTasks: true },
+    credits: { balance: true, dailyCheckin: true, onboardingTasks: true },
     settingsNamespace: 'llm-raccoon',
     channel: true,
   },
@@ -1128,27 +1152,50 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     logoClass: 'doubao',
     // ⚠️ `dailyCheckin: true`（2026-11-03 **真机实测接通**）：`POST /alice/ug/campaign/landing/checkin`
     //    返回 `checked_in:true, reward_amount:200, continuous_days:2, idempotent:true`。
-    //    签到带 `a_bogus` 签名（页面 `bdms.frontierSign` 生成）⇒ 走 CDP 页面会话，
-    //    实现在 `src/doubao-signin.ts` 的 `claimDoubaoDailyViaPage`。
+    //    签到带 `a_bogus` 签名（2026-11-25 起在 `node:vm` 沙箱里跑 `bdms` SDK 生成，
+    //    不依赖浏览器），实现在 `src/doubao-signin.ts` 的 `claimDoubaoDailyViaHttp`。
     // ⚠️⚠️ **`balance: true` 的语义是「本渠道进 credits 表」，不是「上游有余额」**
     //   （2026-11-13 审计返工，PR #29 初版把两件事混成一件）：
     //   这张表同时服务 `credits.claimAll`（签到）与 `credits.balances`（余额），
     //   而 `credits-runtime-parity.spec.ts` 有两条硬不变式把「表里有哪些渠道」
     //   绑在 `credits.balance === true` 上（`Object.keys(table) === 余额能力集`）。
     //   豆包的**签到**必须走这张表（`claimDoubaoDailyCheckin`），故这里必须是 `true`。
-    //   ⚠️ 但上游**没有**积分余额概念（签到给的是「每日额度权益」，不是积分包；
-    //   `src/doubao-credits.ts:15-16` 逐字写明「无独立余额端点」）⇒ 余额那一腿
-    //   由 `credits.balances` 端点**短路成空列表**（见 `src/jet-hub-rpc.ts` 的
-    //   doubao 分支），绝不让一个注定为 `null` 的读数冒出去。
-    //   ⚠️ 为什么不能改 `false`：那会让 `createProviderCredits()` 少一条
-    //   ⇒ `credits.claimAll` 对豆包回 `unsupported provider: doubao` ⇒ 签到静默失效。
+    //   余额那一条走 `src/doubao-credits.ts` 的 `fetchDoubaoBalanceDetailed`：
+    //   `POST /alice/commerce/sale/subscription/overview/`，零浏览器零签名，
+    //   面板能读到真实额度（`quota_balance_overview`）。
     credits: { balance: true, dailyCheckin: true },
-    // ⚠️ **签到有代价 ⇒ 不进每日自动链**（2026-11-03，与 zcode captcha 同型）：
-    //    签到要带 `a_bogus` 签名，它由豆包页面上下文的 `bdms.frontierSign` 生成 ⇒
-    //    每次领取都要现场起一棵浏览器进程树（挂豆包 User Data）。默认开启的自动签到
-    //    等于「用户什么都没点、开 DSH 就起浏览器」—— 白耗资源。用户仍可**手动**签到
-    //   （面板点「一键领取积分」，那是有意行为）。
-    autoCheckinExcluded: true,
+    /**
+     * ★★★ **这两格缺一不可**（2026-11-26 双审 P1）。
+     *
+     * ## 为什么必须登记
+     *
+     * `src/doubao-credits.ts` 会给拿不到逐笔到期的包置 `expiryUnknown: true`
+     * —— 但**展示层要看 `windowDays` 才会把子量渲染成「到期未知」**
+     * （`credit-expiry.js:1267` 那条分支）。而 `windowDays` 由后端
+     * `credits.balances` 按 `usesExpiryWindow` 决定是否回填（`jet-hub-rpc.ts:10741`）。
+     *
+     * 缺这两格的实际后果（正向审计实测）：`splitCreditsByExpiry` 返回 `null`
+     * ⇒ `showPackageList = false` ⇒ **面板只剩「积分 4003」，连 hover 的资源包都不挂**
+     * ⇒ `expiryUnknown` 这个标记**一次都不会出现在 UI 上**。
+     *
+     * ⇒ 红线「不得把未知说成永久」是满足的（它现在什么都不说），
+     *   但**修复意图（让用户知道「会过期、只是不知道哪天」）完全没达成**。
+     *
+     * ## 为什么是这两格成对
+     *
+     * `permanentLock` 那条派生守卫要求「`usesExpiryWindow` 的家必须有
+     * `creditPackages`（同一份数据）」。缺任一格，另一格就是空转。
+     *
+     * ⚠️ **不开 `permanentLock`**：豆包的积分没有「永久」这一档，
+     *   开了会冒出「锁定永久积分」的 UI。
+     */
+    creditPackages: true,
+    usesExpiryWindow: true,
+    // ⚠️ 刻意**不**写 `autoCheckinExcluded`（2026-11-26 复核）：零浏览器之后签到就是
+    //    一条 POST，进不进自动链应由**面板那格「豆包自动签到」**（`doubaoCheckinEnabled()`）
+    //    回答 —— 省略 = `false` ⇒ 默认参与、开关默认勾上，与其余渠道一致；
+    //    用户想要「只在手点时签」就把那格开关关掉（显式 doc 字段优先于默认）。
+    //    别在这里补 `true`：那会把面板开关的默认值改成关，等于替用户做了决定。
     // ⚠️ `rateLimit: false` 必须显式写：本渠道当前没有适配器、不写
     //    `modelRateLimits`、也不在 `probeById` 里 ⇒ 「重测 / 重置」点下去恒惰性
     //   （与 magicrew / accio 旧格同因）。将来接推理链路时再翻正。
@@ -1156,16 +1203,84 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     // ⚠️ 不登记 accountTest / creditPackages / permanentLock / usesExpiryWindow
     //    —— 全部省略 = false，与「上游未实测、不编造数据」的口径一致。
     //
-    // ⚠️⚠️ **`channel: false`（与 codely 当年「UI 先行阶段」同型）**：签到已接通，
-    //    但本渠道**没有模型目录 / 适配器 / auth 服务**（纯签到渠道，无推理链路）。
-    //    `channel: true` 会点燃 `refresh-targets-derived.spec.ts` 的「channel ⇒ 必须有
-    //    modelAdapters 目录」守卫（报错「关闭 provider 后模型仍可选」），而 doubao 根本
-    //    没有目录可关。`credits` 的两个判据都独立于 `channel`：`dailyCheckin: true`
-    //    让签到入口照常出现（`checkinProviders()` 按 `supportsDailyCheckin` 过滤），
-    //    `balance: true` 让豆包进 credits 表（签到的 `claim` 走同一张表；余额那一腿
-    //    由端点短路成空列表，见上方 `credits` 那条）。
-    //    将来接推理链路（目录/适配器/auth）时把本行翻 `true` 并补齐派生登记。
-    channel: false,
+    // ⚠️ 2026-11-28：豆包已接通模型目录/适配器、推理、余额（含真实 end_time 到期日）
+    //    以及聚合路由与临期折算，翻为 `channel: true`（仅因浏览器 Cookie 凭据无
+    //    `XxxAuth` 服务与 refresh 端点而在 `AUTH_EXEMPT` 中登记豁免）。
+    channel: true,
+  },
+
+  {
+    /**
+     * AgnesCode 国内站（`agnescode`，2026-11-19）。
+     *
+     * ⚠️ 这家**不是** `api.agnes-ai.cn` 那个 OpenAI 兼容的 API 产品：
+     * 凭据是桌面客户端 `AgnesCode` 的本机会话（`%APPDATA%\AgnesCode` 的
+     * `code-auth-session.cn.v1`，Chromium os_crypt + DPAPI），推理打的是
+     * 会话里下发的 `bffPublicBaseUrl`（`api-agnes-code.agnes-ai.cn/v1`）。
+     * 因此它没有 API Key 可粘贴 —— 账号入口是「导入本机登录态」。
+     *
+     * ⚠️ 与 `monkeycode` / `monkeycodeintl` 同纪律：两站是**独立账号体系**，
+     * 模型目录按 provider 缓存 ⇒ 必须两个 id。实现完全共用
+     * （`AgnescodeAuth` / `AgnescodeAdapter`），只在 `product` 上分叉。
+     *
+     * ⚠️ **声明位置**：必须插在 `marvis` **之前**。
+     *    末尾三家的相邻关系是硬断言（`provider-registry.spec.ts`）：
+     *    `marvis` 紧邻 `magicrew`（差 1）、`magicrew` 紧邻 `magicrewintl`（差 1）、
+     *    `magicrewintl` 紧邻 `aggregate`（差 1）—— 插在任何一家之间都会把它们
+     *    各自的相邻断言挤坏。**新增 provider 一律插在 `marvis` 之前。**
+     *
+     * ⚠️ `credits.dailyCheckin` **不登记**：AgnesCode 没有签到接口（未取证到，
+     * 与 WorkBuddy 国际版「后端无签到」那次同型判据：没探到就不假装有）。
+     * ⚠️ `creditPackages` **不登记**：余额端点只给「限时 / 永久」两个标量桶，
+     * 没有逐包的到期日期 —— 登记会让卡片 hover 出现我们编的明细
+     * （与 monkeycode 拒绝 `creditPackages` 的理由逐字相同）。
+     * ⚠️ `permanentLock` / `usesExpiryWindow` **不登记**：那两个能力断言的本家
+     * 语义（按包分桶 + `splitBuddyCreditsByExpiry`）在这家并不存在。
+     * ⚠️ `rateLimit` **省略（= true）**：适配器确实会写 `modelRateLimits`
+     * （429 冷却），且 `probeById` 里有本家探针（拉一次目录，不消耗额度）。
+     */
+    id: 'agnescode',
+    label: 'AgnesCode',
+    displayName: 'AgnesCode',
+    logoClass: 'agnescode',
+    credits: { balance: true, dailyCheckin: false },
+    channel: true,
+  },
+  {
+    /**
+     * AgnesCode 国际版（`agnescodeintl`）。
+     *
+     * ⚠️ 与国内站**独立账号体系**（不同的 host 族与不同的桌面构建），
+     * 故必须是另一个 id。能力标记与国内站逐项一致 —— 两站共用一个
+     * `AgnescodeProduct` 形状与同一套实现，没有理由在能力上分叉。
+     */
+    id: 'agnescodeintl',
+    label: 'AgnesCode (国际版)',
+    displayName: 'AgnesCode (国际版)',
+    // ⚠️ 与国内站共用同一份图标资产（同一个产品的两套部署）。
+    logoClass: 'agnescode',
+    credits: { balance: true, dailyCheckin: false },
+    channel: true,
+  },
+  {
+    id: 'today',
+    label: 'Today (国内版)',
+    displayName: 'Today (国内版)',
+    logoClass: 'today',
+    credits: { balance: true, dailyCheckin: false },
+    creditPackages: true,
+    usesExpiryWindow: true,
+    channel: true,
+  },
+  {
+    id: 'todayintl',
+    label: 'Today (国际版)',
+    displayName: 'Today (国际版)',
+    logoClass: 'today',
+    credits: { balance: true, dailyCheckin: false },
+    creditPackages: true,
+    usesExpiryWindow: true,
+    channel: true,
   },
 
   {
@@ -1388,8 +1503,8 @@ export function creditCapabilitiesOf(): Record<string, CreditsCapability> {
     out[d.id] = Object.freeze({
       balance: d.credits.balance,
       // ⚠️ `dailyCheckin` 也是**可省略**字段（见 `CreditsCapability` 的注释：
-      //    raccoon 刻意不登记它），故按本函数「缺失即缺失」的规则一并条件拷贝
-      //    —— 这样「raccoon 没有签到端点」这件事在派生表里也是**可见的缺失**，
+      //    cline / workbuddy 刻意不登记它），故按本函数「缺失即缺失」的规则一并
+      //    条件拷贝 —— 这样「该渠道没有签到端点」这件事在派生表里也是**可见的缺失**，
       //    而不是一个与 `false` 无法区分的 `undefined`。
       //    判据侧一律 `=== true`（`supportsDailyCheckin`），故行为不变。
       ...d.credits.dailyCheckin === undefined ? {} : { dailyCheckin: d.credits.dailyCheckin },

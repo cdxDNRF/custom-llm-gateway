@@ -1041,6 +1041,18 @@ export class OverviewServer {
       return
     }
 
+    if (action === 'check' && request.method === 'POST') {
+      if (provider.checkHealth === undefined) {
+        sendJson(response, 400, { error: `${provider.displayName} 不支持状态检测` })
+        return
+      }
+      const body = await this.safeJson(request)
+      const id = typeof body.id === 'string' && body.id.length > 0 ? body.id : undefined
+      const result = await provider.checkHealth(id)
+      sendJson(response, 200, { ok: true, result })
+      return
+    }
+
     // ── 永久积分锁 ──
     if (action === 'permanentLock' && request.method === 'GET') {
       sendJson(response, 200, { locked: provider.permanentLocked() })

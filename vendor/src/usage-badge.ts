@@ -103,6 +103,36 @@ interface BadgeSnapshot {
   /** 被停用而未计入的账号数。 */
   disabledCount: number
   windowDays?: number
+  /**
+   * 该 provider 当前是否「锁定永久积分」。
+   *
+   * ⚠️ 2026-11-18 补（真实缺陷）：客户端「可用积分 = 短期 + 临期」完全依赖它，
+   *    但徽标快照此前**从未带这个字段** ⇒ 用户锁定后胶囊/弹窗的「可用/总」
+   *    仍不显示。字段语义见 `RpcCreditsBalancesResponse.locked`。
+   */
+  locked?: boolean
+  /**
+   * 「临期」子窗口天数。
+   *
+   * ⚠️ 与 `windowDays` **同生共死**：徽标弹窗的 `splitParts` 用它把「15 天内」
+   * 再切成「临期 / 短期」两段。缺席时前端退化成三段展示（= 引入三档前的形态）。
+   */
+  imminentDays?: number
+  /**
+   * ★★★ **临期积分下限**（2026-11-27 正向审计挖出的真缺陷）。
+   *
+   * ## 症状：整条「客户端阈值」链路是**死接线**
+   *
+   * `usage-badge.js` 里多处写着 `imminentFloor: value?.imminentFloor`，
+   * 但**本接口从来不下发这个字段** ⇒ `value?.imminentFloor` **恒 `undefined`**
+   * ⇒ 客户端所有「按阈值降档」的判据**恒按 0 跑**，与服务端选号**分叉**。
+   *
+   * ⚠️ 它靠「对象 spread」逃过了 tsc —— 客户端把不存在的属性读成 `undefined` 是合法的。
+   * ⇒ **类型上缺字段 = 运行时静默失效**，比报错更难查。
+   */
+  imminentFloor?: number
+  /** ★ **纯短期下限**（同上；`expiring - imminent` ≤ 它 ⇒ 按永久排队）。 */
+  expiringFloor?: number
   subscription?: RpcUsageBadgeSubscription
 }
 
@@ -133,6 +163,14 @@ export interface UsageBadgeDeps {
     provider: string,
   ): BadgeRpcResult<RpcClineQuotaResponse> | undefined | Promise<BadgeRpcResult<RpcClineQuotaResponse> | undefined>
   /** 该渠道的账号池条目（**同步**读内存副本；`enabled !== false` 视为启用）。 */
+  /**
+   * 读该 provider 是否「锁定永久积分」（进程内缓存，不产生 IO）。
+   *
+   * ⚠️ 必须由装配层注入（`pool.permanentLocked`），**不要在客户端另调一次
+   *    `account.getRotation`** —— 「可用」与「锁定」必须来自同一次读数，
+   *    否则两次调用之间用户在面板里改了开关，两个数字会互相矛盾。
+   */
+  readLocked?(provider: string): boolean
   listAccounts(provider: string): readonly ProviderAccountEntry[]
   /** 读当前生效的显示偏好。 */
   readPreference(): BadgePreference
@@ -216,11 +254,40 @@ export function createUsageBadge(deps: UsageBadgeDeps): UsageBadge {
     if (!balances.ok) throw new BadgeRpcFailure(balances.error)
 
     const accounts = balances.value.accounts
+    /** 锁定态三来源：主路径 `balances.value.locked` → 兜底 `deps.readLocked` → 不写该字段。 */
+    const locked = balances.value.locked ?? deps.readLocked?.(provider)
     const snapshot: BadgeSnapshot = {
       at: now(),
       accounts,
       disabledCount: pool.length - enabledIds.length,
       ...balances.value.windowDays === undefined ? {} : { windowDays: balances.value.windowDays },
+      // ⚠️ 与 `windowDays` 成对透传：只带一半会让徽标的临期段恒 0（见字段注释）。
+      ...balances.value.imminentDays === undefined ? {} : { imminentDays: balances.value.imminentDays },
+      /**
+       * ★★★ **两个积分阈值必须一起透传**（2026-11-27 正向审计）。
+       *
+       * 客户端 `usage-badge.js` 早就写了 `imminentFloor: value?.imminentFloor`，
+       * 但**这里不下发** ⇒ 那一格恒 `undefined` ⇒ 阈值功能在客户端**从未生效**。
+       *
+       * ⚠️ 与 `windowDays`/`imminentDays` **必须成对**：只带一半会让「弹窗降档、
+       *    胶囊不降档」两处显示不同数字（同一语义两套实现的经典漂移）。
+       */
+      ...balances.value.imminentFloor === undefined ? {} : { imminentFloor: balances.value.imminentFloor },
+      ...balances.value.expiringFloor === undefined ? {} : { expiringFloor: balances.value.expiringFloor },
+      /**
+       * ⚠️ 2026-11-18：与 windowDays/imminentDays 同批透传（客户端用它决定
+       *    是否显示「可用/总」）。
+       *
+       * 取值优先级：
+       * 1. `balances.value.locked` —— `collectBalances` 已在统一出口补上
+       *    （见 `jet-hub-rpc.ts` 的 `collectBalances` 包装），**这是主路径**；
+       * 2. `deps.readLocked` —— 兜底（万一 collectBalances 的实现没带）；
+       * 3. 都没有 ⇒ 不写该字段 ⇒ 前端按「未锁定」处理（向后兼容）。
+       */
+      // ⚠️ 只求值一次（2026-11-18 正向审计 P3-d）：原写法在判据与赋值里各调一次
+      //    `deps.readLocked?.(provider)`，两次之间用户在面板里改了开关就会
+      //    判据说「有值」而赋值拿到 `undefined` ⇒ 写出 `{ locked: undefined }`。
+      ...(locked === undefined ? {} : { locked }),
     }
     // ⚠️ `subscriptionOf` 的第二个参数是 `ReadonlySet`（它按 id 判「这条余额行
     //    属不属于启用账号」）—— 上面为了传 `accountIds` 用的是数组，这里再包一次。
@@ -297,6 +364,8 @@ export function createUsageBadge(deps: UsageBadgeDeps): UsageBadge {
           accounts: snapshot.accounts,
           disabledCount: snapshot.disabledCount,
           ...snapshot.windowDays === undefined ? {} : { windowDays: snapshot.windowDays },
+          ...snapshot.imminentDays === undefined ? {} : { imminentDays: snapshot.imminentDays },
+          ...snapshot.locked === undefined ? {} : { locked: snapshot.locked },
           ...snapshot.subscription === undefined ? {} : { subscription: snapshot.subscription },
           // 偏好**不进缓存**：它是用户随时可改的展示设置，缓存住会让「刚改完
           // 没生效」看起来像 bug（快照本身可能还是两分钟前的）。
@@ -325,3 +394,36 @@ export function createUsageBadge(deps: UsageBadgeDeps): UsageBadge {
 function isAllFailed(snapshot: BadgeSnapshot): boolean {
   return snapshot.accounts.length > 0 && snapshot.accounts.every((row) => row.error !== undefined)
 }
+
+/**
+ * ★★★ **把 balances 的「窗口 + 阈值」折算成快照字段**（2026-11-27 正向审计，抽成纯函数）。
+ *
+ * ## 为什么要单独抽出来
+ *
+ * 这四格以前是**内联在 `loadSnapshot` 的 spread 里**的，而 `loadSnapshot` 是类内闭包
+ * ⇒ **只能靠源码文本断言守**（本仓已知它会假绿：`if (false)` 包起来仍匹配）。
+ *
+ * 审计实测的原始缺陷：`imminentFloor`/`expiringFloor` **从来没被透传** ⇒
+ * 客户端 `value?.imminentFloor` 恒 `undefined` ⇒ 整条客户端阈值链路是**死接线**。
+ *
+ * 抽成纯函数后就能**行为级**断言「有值就带上、没值就不带」，而不是查源码里有没有那串字。
+ *
+ * ⚠️ **只透传非 `undefined` 的**（不是 `?? 0`）：`0` 是合法值（= 显式关闭），
+ *    而 `undefined` = 「服务端没给」⇒ 两者必须可区分（本仓反复记录的纪律）。
+ */
+export function badgeWindowFieldsOf(
+  balances: {
+    windowDays?: number
+    imminentDays?: number
+    imminentFloor?: number
+    expiringFloor?: number
+  },
+): Pick<BadgeSnapshot, 'windowDays' | 'imminentDays' | 'imminentFloor' | 'expiringFloor'> {
+  return {
+    ...balances.windowDays === undefined ? {} : { windowDays: balances.windowDays },
+    ...balances.imminentDays === undefined ? {} : { imminentDays: balances.imminentDays },
+    ...balances.imminentFloor === undefined ? {} : { imminentFloor: balances.imminentFloor },
+    ...balances.expiringFloor === undefined ? {} : { expiringFloor: balances.expiringFloor },
+  }
+}
+

@@ -43,9 +43,21 @@ import { classifyNativeAbort, NativeSearchCodes, WebNativeError, type NativeSour
 import { errorMessage } from './openai-compat.js'
 import { maskProxyPassword } from './proxy-mask.js'
 import { unwrapQoderEnvelopeStream } from './qoder-envelope.js'
-import { acquireQoderRequest, qoderTrafficGuardEnabled } from './qoder-traffic-guard.js'
+// ⚠️ 形态对齐（`Cosy-MachineOS`，可选 `Cosy-MachineHostname`）：**只补缺失**、可一键关，
+//    功能上非必需 —— 依据与证据强度见该模块头。
+//    ⚠️ `Login-Version` / `Cosy-ClientIp` / `Cosy-MachineId` 是 **WASM 头表自带的**，
+//    不在补的清单里（补了永远命中不了「缺失」分支 = 死代码），见 `alignmentEntries()`。
+import { applyQoderAlignmentHeaders, withQoderAlignmentHeaders } from './qoder-align.js'
+import { acquireQoderRequest, isQoderSlotBusy, qoderTrafficGuardEnabled } from './qoder-traffic-guard.js'
 import { retryAfterMsFromResponse } from './retry-after.js'
 import { QODER, type QoderFallbackModel, type QoderModelPromotion, type QoderProduct } from './qoder-product.js'
+import {
+  nextPromotionEdgeMs,
+  promotionBadgeFor,
+  qoderPromotionCandidate,
+} from './model-promotions.js'
+// ⚠️ 悬停候选行的类型与展示层**共用一份**（`promotion-tooltip.ts` 零 DOM、零网络）。
+import type { PromotionCandidateRow } from './promotion-tooltip.js'
 import { projectRequestImage, type ImageRequestTarget } from './image-budget.js'
 import {
   registerAdapterIdempotent,
@@ -221,16 +233,11 @@ function failureCallOf(error: unknown): { code: string; text: string } {
  * ⚠️ 顺序不变：**额度腿优先**（见 `classifyQoderFailure`），
  * 故「504 + billing 文案」仍归 `quota`。
  */
-export function looksLikeUpstreamProviderError(text: string): boolean {
-  if (/provider_error|provider\s+error|upstream\s+(?:provider\s+)?error|error\s+in\s+upstream\s+response/i.test(
-    text,
-  )) return true
-  // 网关 5xx：HTML 错误页（`504 Gateway Time-out` / `502 Bad Gateway`）与
-  // 上游超时（`First Token Timeout or Upstream Timeout`）。
-  return /gateway\s+time-?out|bad\s+gateway|service\s+(?:temporarily\s+)?unavailable|(?:first\s+token|upstream)\s+timeout/i.test(
-    text,
-  )
-}
+// ⚠️ 实现已提到 `src/upstream-error.ts`（2026-11-21，GitHub issue #130）：
+//    loomy / raccoon 面对的是**同一形态**的网关 5xx，判据必须是**一份实现**。
+//    这里保留同名 re-export，既有调用方与测试零改动。
+import { looksLikeUpstreamProviderError } from './upstream-error.js'
+export { looksLikeUpstreamProviderError }
 
 /**
  * Qoder 的失败类别。
@@ -274,7 +281,15 @@ export function looksLikeUpstreamProviderError(text: string): boolean {
  * 后者是**额度专用**判据（含文案兜底），保留原样不动（既有调用方与测试
  * 依赖它）。本函数是**更宽**的分类入口，额度也在其中。
  */
-export type QoderFailureClass = 'quota' | 'rate' | 'auth' | 'upstream' | 'other' | 'transport'
+/**
+ * `.` `slot-busy`（issue #117）：**本地并发名额被占** —— 不是上游错误，是
+ * 「这个账号正在跑别的请求」。语义上属于「**要换号、但绝不写冷却**」：
+ * - {@link shouldRotateQoderAccount} 是 `cls !== 'other'` ⇒ 自动为 true ✅
+ * - {@link recordsQoderRateLimit} 只认 `quota`/`rate` ⇒ 自动为 false ✅
+ *   （名额忙不是账号额度问题，写冷却会把**好号**封掉）
+ */
+export type QoderFailureClass =
+  | 'quota' | 'rate' | 'auth' | 'upstream' | 'other' | 'transport' | 'slot-busy'
 
 /**
  * 单次 `stream()` 里，**传输级失败**最多允许的额外尝试次数（不含首发）。
@@ -368,6 +383,16 @@ export function transportErrorDetail(error: unknown): string {
  * @param code - `LlmError.code`（拿不到时传 `''`）。
  * @param text - 上游原文 / 错误 message（供文案腿使用；无则传 `''`）。
  */
+/**
+ * Permit one CLI-identity retry only for an app-only model's explicit routing/signature rejection.
+ * Queue and billing responses must stay on their existing wait/account-switch paths.
+ */
+export function shouldFallbackQoderAppIdentity(status: number, body: string): boolean {
+  if (status !== 400 && status !== 403) return false
+  if (/10605|model_queued|credit|quota|billing/i.test(body)) return false
+  return /signature\s+(?:invalid|mismatch)|invalid\s+signature|client[_ -]?(?:type|identity)|session[_ -]?type|business[_ -]?(?:product|type)|unsupported\s+model|model[_ -]?not[_ -]?found/i.test(body)
+}
+
 export function classifyQoderFailure(code: string, text: string): QoderFailureClass {
   // ① 额度：码值（含 `QUOTA` 别名）+ 文案兜底，判据只留一份（`isQuotaExceededError`
   //    的等价形态，但这里按「码 + 文本」两参形式表达，供无 `Error` 对象的场合复用）。
@@ -905,6 +930,13 @@ export class QoderAdapter extends LlmAdapter {
   private readonly product: QoderProduct
   private readonly fetchImpl: typeof fetch
   /**
+   * **构造期**的全局 `fetch` 引用：判「是否注入了单测替身」的比较基准。
+   *
+   * ⚠️ 必须单独存一份，**不能**拿调用点的全局 `fetch` 当基准 —— 见
+   * {@link hasInjectedFetchImpl} 的失效形态。
+   */
+  private readonly baselineFetch: typeof fetch
+  /**
    * 按账号取出口 fetcher（`undefined` = 恒直连）。
    *
    * ⚠️ 与 `fetchImpl` **并存不是替代**：`fetchImpl` 是单测替身（优先级最高），
@@ -912,23 +944,37 @@ export class QoderAdapter extends LlmAdapter {
    */
   private readonly fetchFor: ((accountId: string) => typeof fetch) | undefined
   /**
-   * 出口 fetcher 是否被**单测替身**顶掉了（= 注入的 `fetchImpl` 不等于全局 `fetch`）。
+   * 出口 fetcher 是否被**单测替身**顶掉了（= 注入的 `fetchImpl` 不等于**构造期**的全局 `fetch`）。
    *
-   * ⚠️ 为什么用「`!==` 全局 `fetch`」而**不是**在构造期记一个
+   * ⚠️ 为什么用「引用不等于基准」而**不是**在构造期记一个
    * `options.fetchImpl !== undefined` 布尔：`ratelimit-misreport-behavior.spec.ts`
    * 这类既有用例是**构造后直接 `adapter.fetchImpl = 替身`** 的（拿不到构造参数），
    * 构造期布尔对它恒为 false ⇒ 实现落到 `fetchFor` / 全局 `fetch` ⇒ 真发网络，
    * 全量跑起来表现为 `expected 'TRANSPORT' to be 'QUOTA_EXCEEDED'`（本轮实测）。
-   * 而「引用不等于全局 `fetch`」这一判据**同时覆盖**「构造期注入」与「事后赋值」。
+   * 而「引用不等于基准」这一判据**同时覆盖**「构造期注入」与「事后赋值」。
+   *
+   * ⚠️⚠️ **基准必须是构造期快照，不能是调用点的全局 `fetch`**（真实缺陷，
+   * 2026-11-16 由宿主侧接入出站对齐层时暴露）：
+   *
+   * | 场景 | 拿全局 `fetch` 当基准（旧） | 拿构造期快照当基准（新） |
+   * |---|---|---|
+   * | 构造期注入替身 | 判为已注入 ✅ | 判为已注入 ✅ |
+   * | 构造后 `adapter.fetchImpl = 替身` | 判为已注入 ✅ | 判为已注入 ✅ |
+   * | **构造后全局 `fetch` 被包装**（宿主对齐层 / OTel 埋点 / mock server / 代理库） | **判为已注入 ❌** | 判为未注入 ✅ |
+   *
+   * 旧判据在最后一行会**静默跳过 `fetchFor`（per-账号出口代理）**，并回落到
+   * **构造期捕获的原始全局 `fetch`** ⇒ 换号只换了凭据、出口没换。症状与
+   * `2026-10-21` 那次真实报障同族：墙外环境下恒 connect 超时、且**无任何报错**，
+   * 该渠道从聚合轮换里静默消失。
    *
    * ⚠️ 也不能只把两个分支调序了事 —— `fetchImpl` 在构造期已被 `?? fetch` 填满，
    * 靠判空无法区分「注入」与「默认」。
    *
-   * ⚠️ 残余弱点（如实登记）：调用方注入一份**恰好等于全局 `fetch` 的引用**时会被
-   * 判成「未注入」—— 但那时两种语义**没有可观察差异**，不构成缺陷。
+   * ⚠️ 残余弱点（如实登记）：调用方注入一份**恰好等于构造期全局 `fetch` 的引用**时
+   * 会被判成「未注入」—— 但那时两种语义**没有可观察差异**，不构成缺陷。
    */
   private get hasInjectedFetchImpl(): boolean {
-    return this.fetchImpl !== fetch
+    return this.fetchImpl !== this.baselineFetch
   }
   /**
    * ⚠️ **2026-10-08 Task 7b：三个方法收敛到共享骨架** `createModelCatalog`。
@@ -968,6 +1014,11 @@ export class QoderAdapter extends LlmAdapter {
   constructor(private readonly options: QoderAdapterOptions) {
     super()
     this.product = options.product ?? QODER
+    // ⚠️ 顺序与语义都是刻意的：先取**构造期**的全局 `fetch` 作基准，再让
+    //    `fetchImpl` 落到 `options.fetchImpl ?? fetch`。两者在这一刻相等是
+    //    「未注入」的正常形态；之后全局 `fetch` 被别人替换**不影响**基准，
+    //    这正是修掉「宿主事后包装 fetch ⇒ 静默跳过出口代理」的关键。
+    this.baselineFetch = fetch
     this.fetchImpl = options.fetchImpl ?? fetch
     this.fetchFor = options.fetchFor
     this.catalogGate = new RemoteCatalogGate(
@@ -1168,7 +1219,9 @@ export class QoderAdapter extends LlmAdapter {
       try {
         response = await searchFetcher(req.url, {
           method: 'POST',
-          headers: { ...req.headers, 'X-Session-ID': randomUUID() },
+          // ⚠️ 形态对齐：补 `Cosy-MachineOS`（默认；`Cosy-MachineHostname` 需显式开）。
+          //    只补缺失 —— WASM 若已生成同名头就原样保留（签名相关头不在补的清单里）。
+          headers: withQoderAlignmentHeaders({ ...req.headers, 'X-Session-ID': randomUUID() }),
           body: req.body,
           signal: composed,
         })
@@ -1364,6 +1417,54 @@ export class QoderAdapter extends LlmAdapter {
   }
 
   /**
+   * ★ 本家目录里的**未决**活动候选（方案 A：选择器悬停的数据来源）。
+   *
+   * ⚠️ 与 buddy 家**刻意不同**的一处：本家交的是 `catalogSource()`（远端 ∪ 兜底表
+   * 归一后的同一形状），所以**离线路径也有候选** —— 兜底表本来就带 promotion,
+   * 与 `qoderDisplayName` 的倍率后缀同判据（不是新增一份静态猜测）。buddy 家
+   * 反过来：它的兜底表**没有** promos，离线只能空。
+   *
+   * ⚠️ 逐条走 `qoderPromotionCandidate`（与 toCatalogEntry 同一个构造函数）,
+   * 不另写一份解析：同一 schema 两套判据是本仓的复发缺陷形态。日志出口也复用
+   * `this.promotionWarn`（按消息去重，免得渲染路径刷屏）。
+   *
+   * ⚠️ 交出去的是**未决候选**：徽标在装配时刻挑定并缓存正是 issue #101 要修的
+   * 形态；悬停侧每次渲染重读时钟。
+   */
+  promotionCandidates(): readonly PromotionCandidateRow[] {
+    const rows: PromotionCandidateRow[] = []
+    for (const model of this.catalogSource()) {
+      const promotion = qoderPromotionCandidate(
+        model.promotion, model.id, 'Asia/Shanghai', this.promotionWarn,
+      )
+      if (promotion !== undefined) rows.push({ modelId: model.id, promotion })
+    }
+    return rows
+  }
+
+  /**
+   * 徽标解析的日志出口（与 `options.warn` 同一个通道），**按消息去重**。
+   *
+   * ⚠️ 为什么必须去重：本回调挂在 toCatalogEntry 上，而它对**目录里每一条**、
+   * 每次 listModels 都跑。上游若真的发出读不懂的窗口，不去重就是
+   * 「每次打开选择器 × 每个坏条目」一行 —— 参考实现把日志留在解析路径正是
+   * 为了躲开这一格（docs/PROMO_BADGE.md 与 src/promo.ts 的 parseDaily）。
+   * 这里没有独立的解析点（Qoder 的活动就在目录行里），所以改为**每条消息只播一次**。
+   *
+   * ⚠️ 上限：去重表按消息文本存，条目数量级 = 目录大小，仍要封顶，
+   * 免得长期运行的进程攒出一张没人读的字典。封顶后**不再播**也不清空 ——
+   * 宁可少一条日志，也不要一个会自己长大的内存。
+   */
+  private readonly promotionWarned = new Set<string>()
+
+  private readonly promotionWarn = (message: string): void => {
+    if (this.promotionWarned.has(message)) return
+    if (this.promotionWarned.size >= 64) return
+    this.promotionWarned.add(message)
+    this.options.warn?.(message)
+  }
+
+  /**
    * 把本家目录条目（**远端优先**，回退兜底表）转成共享骨架的中间结构。
    *
    * ⚠️ 远端条目经 `src/qoder-catalog.ts` 归一成与兜底表**同形**的结构后才到这里
@@ -1372,6 +1473,17 @@ export class QoderAdapter extends LlmAdapter {
    */
   private toCatalogEntry(model: QoderFallbackModel): CatalogEntry {
     const reasoning = this.reasoningForEntry(model)
+    // ★ 徽标（issue #101）：Qoder 目录每行自带一个 promotion，文案也是上游给的。
+    // ⚠️ 时钟必须在**装配时刻**读（nowImpl，与目录新鲜度同一个注入时钟）：上游给的
+    // 是墙钟窗口，而目录是进程启动时取的一份快照 —— 在解析时挑定会让白天启动的进程
+    // 永远不画（active 恒 false），那正是 issue #101 的成因。
+    // ⚠️ 窗口外**什么都不画**（standingEligible: false）：宿主徽标契约只有 text + tone、
+    // 没有悬停位，把「错峰 4 折」画在没打折的时刻就是在说一件没发生的事。参考实现的
+    // 卡片可以画成降饱和胶囊（有悬停可写「几点生效」），这里不能 —— 刻意分叉，非漏接。
+    // 兜底表与远端**同源**（qoder-catalog.ts 归一成同一形状），故离线路径也画得出，
+    // 与 qoderDisplayName 的倍率后缀同判据，不是新增一份静态猜测。
+    const promotion = qoderPromotionCandidate(model.promotion, model.id, 'Asia/Shanghai', this.promotionWarn)
+    const badge = promotionBadgeFor(promotion === undefined ? undefined : [promotion], this.nowImpl())
     return {
       id: model.id,
       name: qoderDisplayName(model),
@@ -1395,6 +1507,7 @@ export class QoderAdapter extends LlmAdapter {
        * 于是端到端仍只到「展示名里带 `· 免费`」为止。
        */
       ...model.isFree === true ? { isFree: true } : {},
+      ...badge === undefined ? {} : { badge },
     }
   }
 
@@ -1536,6 +1649,28 @@ export class QoderAdapter extends LlmAdapter {
   }
 
   /**
+   * 下一个会**改变徽标**的时刻（epoch 毫秒）；没有排定边界 ⇒ undefined。
+   *
+   * 供接线层的活动边界播报器排程（src/promotion-edge-broadcast.ts）。
+   *
+   * ⚠️ 同步、**不打网络**：只读已落地的目录（远端 ?? 兜底表 —— 本家兜底表
+   * **带** promotion 字段，与倍率后缀同源，故离线路径也有真实边界）。
+   * ⚠️ 时钟用注入的 nowImpl：单测里要让边界随假时钟走。
+   */
+  nextPromotionEdgeAt(nowMs: number = this.nowImpl()): number | undefined {
+    const all = this.catalogSource()
+    let best: number | undefined
+    for (const entry of all) {
+      const candidate = qoderPromotionCandidate(entry.promotion, entry.id, 'Asia/Shanghai')
+      if (candidate === undefined) continue
+      const edge = nextPromotionEdgeMs([candidate], nowMs)
+      if (edge === undefined) continue
+      if (best === undefined || edge < best) best = edge
+    }
+    return best
+  }
+
+  /**
    * 懒加载远端模型目录（**每 20 分钟**一次；失败/空结果走闸门冷却）。
    *
    * 三条口径与其余 12 家逐字同构：
@@ -1554,6 +1689,17 @@ export class QoderAdapter extends LlmAdapter {
       if (models.length === 0) return false
       this.remoteModels = [...models]
       this.catalogAt = this.nowImpl()
+              /**
+         * ★ **落盘（SWR 写盘那一半）** —— 2026-11-20，与 `buddy-adapter` 同款。
+         *
+         * ⚠️ 本家**只有一个目录来源** ⇒ 「拿到非空目录」即 `complete`
+         *（与 `RemoteCatalogGate` 对裸布尔的归一化口径一致：`complete = got`）。
+         * 故不需要额外的完整性判据。
+         *
+         * ⚠️ 只写**非空**目录：空目录若覆盖磁盘上更好的旧缓存，下次启动会更差。
+         * 那一层由 `writeCatalogCache` 自己挡（`entries.length === 0` 直接返回 false）。
+         */
+        this.catalog.rememberForDisk?.(this.syncCatalogEntries())
       return true
     })
   }
@@ -1732,6 +1878,14 @@ export class QoderAdapter extends LlmAdapter {
     const tools = buildQoderTools(options.tools)
 
     const fallback = this.catalogModel(options.model)
+    // App identity is a narrow lane for remotely discovered app-only models; the CLI
+    // default continues to serve every standard model and the independent web-search path.
+    const appOnlyModel = fallback?.requiresAppIdentity === true
+    let requestMetadata = appOnlyModel
+      ? (this.product.appClientMetadata ?? this.product.clientMetadata)
+      : this.product.clientMetadata
+    let requestSessionType = appOnlyModel ? this.product.appSessionType : undefined
+    let appIdentityCliFallbackUsed = false
 
     /**
      * 会话自动命名（`purpose: 'session-title'`）的思考与预算决策（issue IKKVDH）。
@@ -1767,11 +1921,12 @@ export class QoderAdapter extends LlmAdapter {
             securityOauthToken: c.security_oauth_token ?? c.access_token,
           },
           machineId: c.machine_id,
-          metadata: { ...this.product.clientMetadata },
+          metadata: { ...requestMetadata },
           host: this.product.encryptedInferBase,
         })
         return client.prepareInfer({
           modelKey: options.model,
+          ...(requestSessionType === undefined ? {} : { sessionType: requestSessionType }),
           userText,
           ...(systemText !== undefined ? { systemText } : {}),
           isReasoning: fallback?.supportsThinking ?? false,
@@ -1895,9 +2050,13 @@ export class QoderAdapter extends LlmAdapter {
      * ⚠️ 优先级：`fetchImpl`（单测替身，**且必须是显式注入**）> `fetchFor`（生产代理）
      * > 全局 `fetch`。单测只要传了 `fetchImpl` 就完全绕过代理，不必关心池子。
      *
-     * ⚠️ 判「是否注入」必须靠 {@link hasInjectedFetchImpl}，**不能**写成
-     * `this.fetchImpl !== fetch`：调用方注入一份**包着全局 fetch 的包装器**时
-     * 两者引用不同，该判据会误判成已注入 ⇒ 生产出口被单测替身顶掉。
+     * ⚠️ 判「是否注入」必须靠 {@link hasInjectedFetchImpl}，**不能**在这里另写一份
+     * 引用比较：`fetchImpl` 与「**构造期**的全局 `fetch`」（`baselineFetch`）不同
+     * 才算注入。若拿**调用点**的全局 `fetch` 当基准，宿主在构造之后包装
+     * `globalThis.fetch`（出站层 / OTel 埋点 / mock server / 代理库）就会被
+     * 误判成已注入 ⇒ **per-账号出口代理（`fetchFor`）被静默跳过**，请求回落到
+     * 构造期捕获的那个**原始**全局 `fetch`（不是「被单测替身顶掉」——那条路径
+     * 上根本没有替身，见正向审计 PR #91 P3-2 的更正）。
      * ⚠️ 也不能只把两个分支调序了事 —— `fetchImpl` 在构造期已被 `?? fetch`
      * 填满，调序后 `fetchFor` 反而**永远**轮不到（生产代理全失效）。
      *
@@ -1935,7 +2094,13 @@ export class QoderAdapter extends LlmAdapter {
     //
     // ⇒ 用 `this.product.id`（取值恰好是 `'qoder'` / `'qodercn'`），
     //   国际版的输出**逐字节不变**，中国版从此说自己的名字。
-    const label = this.product.id
+    //
+    // ⚠️ 声明**下移**到「名额拿到之后、`sendEncrypted` 之前」（issue #117）：
+    //   `tests/unit/qoder-proxy.spec.ts` 有一条加固断言 ——「从 `const label` 起
+    //   600 **字符**（去注释后）的窗口里必须出现 `fetcherForCurrentAccount()`，
+    //   且不得出现裸 `await fetch(`」。本 PR 在两者之间插入了换号逻辑，
+    //   把那个调用挤出了窗口 ⇒ 断言变红。把 label 挪到**紧邻** `sendEncrypted`
+    //   的位置既保住原断言的语义（它要守的是「推理块走 fetcher」），又让窗口重归紧凑。
     /**
      * 本轮已用掉的**传输级**额外尝试次数（每次换一个账号，见
      * {@link QODER_TRANSPORT_MAX_RETRIES}）。
@@ -1967,9 +2132,40 @@ export class QoderAdapter extends LlmAdapter {
     let emitted = false
     for (;;) {
       const request = await buildRequest(credential)
-      using slot = guardTraffic
-        ? await acquireQoderRequest(this.product.id, credential.uid!, options.signal)
-        : undefined
+      /**
+       * ★★★ **名额被占 ⇒ 换下一个账号**（GitHub issue #117 的主修）。
+       *
+       * 修前这里是裸 `await acquireQoderRequest(...)`：名额被占时抛 `QUEUE`，
+       * 而**抛点在换号通路之外**（`switchAccountOnQuota` 只挂在额度/401-403/
+       * 其它非 ok 三条分支上）⇒ 一个账号占着名额 = **整条渠道的新会话全部失败**，
+       * 多账号池在这一步完全没起作用。
+       *
+       * 现在把它接上：命中结构化标记就换号并 `continue` 重发。
+       * ⚠️ 三条边界全部在 {@link acquireSlotOrRotate} 里。
+       */
+      const acquired = await this.acquireSlotOrRotate({
+        guardTraffic,
+        credential,
+        options,
+        tried: triedAccounts,
+        activeAccountId,
+        emitted,
+      })
+      if (acquired.kind === 'rotate') {
+        credential = acquired.credential
+        activeAccountId = acquired.accountId
+        /**
+         * ⚠️ **必须重置**（正向审计 P2-1）：既有的三条换号分支
+         * （额度 / 401-403 / 其它非 ok）都写了这一句，本路径漏了。
+         *
+         * 确定性复现：同一请求先撞 401 为 **A** 续期过（`authRefreshed = true`），
+         * 随后因名额忙换到 **B**；B 的 401 因 `authRefreshed` 仍为 true **不再续期**
+         * ⇒ 直接抛 `AUTH` ⇒ 用户看到「凭据无效」，而真因是**换了号没重置这个标志**。
+         */
+        authRefreshed = false
+        continue
+      }
+      using slot = acquired.slot
       if (queueAttempts > 0 && Date.now() >= queueDeadline) {
         throw new LlmError('qoder: 排队等待超时', 'QUEUE')
       }
@@ -2001,6 +2197,9 @@ export class QoderAdapter extends LlmAdapter {
        * ② **abort 绝不重试**（用户点了停止还继续发是不可接受的行为）；
        * ③ **耗尽后抛原错误**，保住 `cause`（上层要能程序化取真因）。
        */
+      // ⚠️ 声明在 `try` **之前**（`catch` 与后面若干分支都要用它），
+      //    但仍在 `using slot` 之后 —— 见上方「声明下移」那段注释。
+      const label = this.product.id
       try {
         response = await this.sendEncrypted(request, options, fetcherForCurrentAccount())
       } catch (error) {
@@ -2065,6 +2264,19 @@ export class QoderAdapter extends LlmAdapter {
         activeAccountId = switched.accountId
         authRefreshed = false // 新账号可再续期一次
         continue
+      }
+
+      if (!response.ok && appOnlyModel && !appIdentityCliFallbackUsed) {
+        const appIdentityErrorBody = await response.clone().text().catch(() => '')
+        if (shouldFallbackQoderAppIdentity(response.status, appIdentityErrorBody)) {
+          // One app→CLI retry is limited to this single app-only model; no request
+          // for standard models/search is ever rewritten or retried on another identity.
+          appIdentityCliFallbackUsed = true
+          this.options.warn?.(`[${this.product.id}] app identity rejected for hmodel; retrying once with CLI identity`)
+          requestMetadata = this.product.clientMetadata
+          requestSessionType = undefined
+          continue
+        }
       }
 
       const errorText = response.ok ? '' : await response.text().catch(() => '')
@@ -2301,6 +2513,97 @@ export class QoderAdapter extends LlmAdapter {
    *   忘记传时静默退化成「一律记额度冷却」—— 那正是 2026-10-10「全池被封」的形态。
    * @returns 新凭据；无可用账号时 `undefined`（调用方如实抛出原错误）。
    */
+  /**
+   * 申请本地并发名额；**名额被占时自动换下一个账号**（GitHub issue #117）。
+   *
+   * ## 为什么单独抽一个方法而不是就地 `try/catch`
+   *
+   * 调用点用的是 `using slot = …`（`Disposable` 的**作用域**释放）。若把
+   * `await acquireQoderRequest(...)` 直接包进 `try`，「换号后 continue」与
+   * 「slot 在迭代结束时释放」这两件事会混在同一个 try 里 —— 换号路径上
+   * `using` 根本没执行，而正常路径上它又必须活到迭代末尾。抽成「返回
+   * `{kind:'ok', slot}` 或 `{kind:'rotate', …}`」就干净了：调用方拿到结果再决定
+   * `continue` 还是 `using`，两件事各自在自己的作用域里。
+   *
+   * ## 三条边界（issue 逐条点名的，全部在这里）
+   *
+   * 1. **拿不到当前账号 id ⇒ 不换号**：没有身份就无法把它加进 `tried`，
+   *    池可能把同一个号再给回来（死循环风险）。
+   * 2. **已 `emitted` ⇒ 不换号**：换号会重发整条请求，已输出的片段会被再吐一遍
+   *    （与 PR #79 对抗审计 P0 那条不变式**同源**）。
+   * 3. **换不到号 ⇒ 抛原错误**：所有号都忙时，「本地排队」才是正确结论 ——
+   *    不能静默挂起、也不能变成无限重试。
+   *
+   * ⚠️ 计数语义：本路径**不消费** `transportRetries` / `queueAttempts` ——
+   * 名额是本地资源竞争，不是上游让我等、也不是传输故障。上限由 `tried` 集合
+   * 与池的大小天然兜住（每个号最多试一次）。
+   */
+  private async acquireSlotOrRotate(input: {
+    readonly guardTraffic: boolean
+    readonly credential: QoderCredential
+    readonly options: GenerateOptions
+    readonly tried: Set<string>
+    readonly activeAccountId: string | undefined
+    readonly emitted: boolean
+  }): Promise<
+    | { readonly kind: 'ok'; readonly slot: Disposable | undefined }
+    | { readonly kind: 'rotate'; readonly credential: QoderCredential; readonly accountId: string }
+  > {
+    try {
+      const slot = input.guardTraffic
+        ? await acquireQoderRequest(this.product.id, input.credential.uid!, input.options.signal)
+        : undefined
+      return { kind: 'ok', slot }
+    } catch (error) {
+      // 边界③的一半：不是名额冲突 ⇒ 原样抛（其它错误仍走既有通路）。
+      if (!isQoderSlotBusy(error)) throw error
+      // 边界②：已经向消费者吐过内容 ⇒ 换号会重放，宁可失败。
+      if (input.emitted) throw error
+      // 边界①：没有账号身份 ⇒ 无法 `tried`，不换。
+      /**
+       * ⚠️ 判据是 **`trim()` 后非空**（对抗审计 P3）：`'   '` 的 `length` 是 3，
+       * 只看 `length === 0` 会放行一个**不是身份**的值 ⇒ 它进了 `tried` 也排不掉
+       * 任何真实账号。与 qoder 其它处「空白 id 不覆盖真 id」的判据同形。
+       */
+      if (input.activeAccountId === undefined || input.activeAccountId.trim().length === 0) throw error
+      /**
+       * ⚠️ **换号过程自己抛错时，必须抛回原来那个「名额忙」错误**（正向审计 P2-2）。
+       *
+       * `switchAccountOnQuota` 内部只隔离了「写冷却标记失败」，**取号本身**
+       * （`getAvailableAccount`，要读盘）抛错时错误会冒出来 ⇒ 用户看到
+       * 裸 `Error: pool read failed`（**没有 code**），而真因是「这个号正忙」。
+       *
+       * 与 `transport` 分支的 P2-8 纪律同向：**诊断信息可以丢，用户可见的
+       * 错误码不能丢** —— 码决定宿主/聚合层怎么处理（本仓记过多次「码丢了 ⇒
+       * 客户端把它整条换成不准的文案」）。
+       */
+      let next: Awaited<ReturnType<QoderAdapter['switchAccountOnQuota']>>
+      try {
+        next = await this.switchAccountOnQuota(
+          input.options, input.tried, input.activeAccountId, 'slot-busy',
+        )
+      } catch (switchError) {
+        /**
+         * ⚠️⚠️ **只把「无码的意外」折成原错误，有码的必须透传**（对抗审计 P2-4）。
+         *
+         * 我第一版是裸 `catch { throw error }` —— 太宽：换到的新账号**凭据缺 `uid`**
+         * 时 `switchAccountOnQuota` 会抛带 `MISSING_CREDENTIAL` 的 `LlmError`，
+         * 被我折成「并发已满 / `QUEUE`」⇒ 用户看到**完全错误的指引**
+         *（以为等一等就好，实际要去重新登录）。
+         *
+         * 这与同文件 transport 分支的 P2-8 纪律**逐字同形**：
+         * 「**诊断信息可以丢，用户可见的错误码不能丢**」。
+         * 折成原错误的只有「池读盘失败」这类裸 `Error`（它们没有码可用）。
+         */
+        if (switchError instanceof LlmError) throw switchError
+        throw error
+      }
+      // 边界③的另一半：换不到号 ⇒ 抛原错误（「本地排队」是正确结论）。
+      if (next === undefined) throw error
+      return { kind: 'rotate', credential: next.credential, accountId: next.accountId }
+    }
+  }
+
   private async switchAccountOnQuota(
     options: GenerateOptions,
     tried: Set<string>,
@@ -2563,6 +2866,11 @@ export class QoderAdapter extends LlmAdapter {
   ): Promise<Response> {
     const headers = new Headers(request.headers)
     headers.set('Accept', 'text/event-stream')
+    // 形态对齐：补 `Cosy-MachineOS`（默认；`Cosy-MachineHostname` 需显式开）。
+    // ⚠️ 放在**签名之后**（`request.headers` 已是 WASM 的输出）—— 补的头不在签名
+    //    载荷里（签名覆盖 payload + key + date + body + path），且只补缺失，
+    //    所以不会碰 `Authorization` 里的 `Bearer COSY.<载荷>.<签名>`。
+    applyQoderAlignmentHeaders(headers)
     try {
       return await fetcher(request.url, {
         method: 'POST',
@@ -2603,15 +2911,27 @@ export class QoderAdapter extends LlmAdapter {
 export function promotionActiveNow(promotion: QoderModelPromotion, now: Date): boolean {
   const { windowStart, windowEnd } = promotion
   if (windowStart === undefined || windowEnd === undefined) return promotion.active
-  const toMinutes = (hhmm: string): number | undefined => {
+  // ⚠️ `24:00` 只在**终点**位置合法（= 当日末尾 1440）：徽标腿
+  // `src/model-promotions.ts` 的 `clockMinute` 有专门分支接受它，buddy 价格腿
+  // 也已放宽 —— 三处必须同判据（PR #104 正向审计 P2-2）。
+  const toMinutes = (hhmm: string, allowEndOfDay = false): number | undefined => {
     const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim())
     if (m === null) return undefined
     const h = Number(m[1]); const min = Number(m[2])
-    return h < 24 && min < 60 ? h * 60 + min : undefined
+    if (min >= 60) return undefined
+    if (h > 24) return undefined
+    if (h === 24) return allowEndOfDay && min === 0 ? 24 * 60 : undefined
+    return h * 60 + min
   }
   const start = toMinutes(windowStart)
-  const end = toMinutes(windowEnd)
-  if (start === undefined || end === undefined) return promotion.active
+  const end = toMinutes(windowEnd, true)
+  // ⚠️⚠️ **「字段缺席」与「字段读不懂」必须分开**（PR #104 对抗审计 P1-3）：
+  // 缺席 ⇒ 回退目录快照 `active`（既有契约，上游没给窗口就信它）；
+  // 声明了却读不懂（`'24:00'` 当起点、`'09:60'`、`'soon'`、任意换形）⇒ **fail-closed**，
+  // 不能回退快照 —— 否则上游把窗口换个写法，价格腿就退回一个**冻结在目录下发时刻**
+  // 的布尔，而徽标腿已把该窗口判死 ⇒ 两腿反向（腾讯「徽标灭/价格亮」、Qoder
+  // 「徽标亮/价格灭」，同语义两个渠道相反展示）。
+  if (start === undefined || end === undefined) return false
 
   // 取 UTC+8 的「墙上时间」（目录时区与用户一致，故无需真实时区换算）
   const utc8 = new Date(now.getTime() + 8 * 3_600_000)

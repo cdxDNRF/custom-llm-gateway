@@ -13,6 +13,7 @@ import { mkdirSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { CODEBUDDY, WORKBUDDY } from '../../vendor/src/product.js'
+import { TODAY, TODAY_INTL } from '../../vendor/src/today-product.js'
 import { createBuddyProvider } from './buddy.js'
 import { createTraeProvider } from './trae.js'
 import { createQoderProvider } from './qoder.js'
@@ -29,6 +30,8 @@ import {
   createAiStudioProvider,
   createVertexProvider,
   createGeminiWebProvider,
+  createDoubaoProvider,
+  createTodayProvider,
 } from './extended.js'
 import { createAccioProvider, createOfficeAceProvider } from './extended.js'
 import { createBuildProvider } from './build.js'
@@ -348,6 +351,9 @@ function factoryFor(
     aistudio: () => createAiStudioProvider(dir, level),
     vertex: () => createVertexProvider(dir, level),
     geminiweb: () => createGeminiWebProvider(dir, level),
+    doubao: () => createDoubaoProvider(dir, level),
+    today: () => createTodayProvider(TODAY, dir, level),
+    todayintl: () => createTodayProvider(TODAY_INTL, dir, level),
     build: () => createBuildProvider(
       dir,
       level,
@@ -411,6 +417,9 @@ export async function createProviders(config: GatewayConfig): Promise<Provider[]
     () => createBuildProviderBuild(config),
     () => createVertexProvider(dir, level),
     () => createGeminiWebProvider(dir, level),
+    () => createDoubaoProvider(dir, level),
+    () => createTodayProvider(TODAY, dir, level),
+    () => createTodayProvider(TODAY_INTL, dir, level),
   ]
   const ids = PROVIDER_CATALOG.map((e) => e.id)
 

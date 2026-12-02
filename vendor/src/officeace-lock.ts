@@ -65,8 +65,25 @@
  * 连 `resolveUnlocked()` 那条旧路径都不碰（那条路径里有池兜底）。
  */
 
-import { buddyExpiringWindowMs } from './buddy-balance-rank.js'
+import {
+  buddyExpiringWindowMs,
+  resolveImminentWindowMs,
+} from './buddy-balance-rank.js'
 import type { OfficeAceCredential, OfficeAceSubscriptionSummary } from './officeace-auth.js'
+
+/**
+ * ★★★ **子代理起点分配**（2026-11-25）。
+ *
+ * 本家是**自建选号**的 provider（不走 `createCredentialResolver`）⇒ 用户在面板
+ * 里给子代理配的起点策略原先对它**静默无效、零报错**（与 `codearts` 同形态）。
+ *
+ * ⚠️ 判据**全部**在共享纯函数模块里（与 resolver 同一份实现），
+ * 本文件**一行判据都不写** —— 手抄一份会让同一语义两套实现必然漂移。
+ */
+import { OFFICEACE } from './officeace-product.js'
+import { decideSubagentStart, registerSubagentStartIfNeeded } from './subagent-start.js'
+import type { SubagentStartPoolLike } from './subagent-start.js'
+
 
 /** 池内一个候选账号的最小形状（结构类型，便于单测注入替身）。 */
 export interface OfficeAceAccountRef {
@@ -111,11 +128,73 @@ export interface OfficeAceLockDeps {
    *    「池为空则读兼容文件」两个语义，复刻必然漂移。锁定是新增行为，
    *    解锁态必须**一个字节都不变**。
    */
-  readonly resolveUnlocked: () => Promise<OfficeAceCredential | undefined>
+  /**
+   * ★ 未锁定态的取凭据路径（2026-11-26 起接收 `sessionId`）。
+   *
+   * ## 为什么现在要传 `sessionId`
+   *
+   * 上游审计 P1-c：「officeace 的接线只挂在 `permanentLocked()` 分支，
+   * **默认未锁定态第一条早退走 `resolveUnlocked`（不接 `sessionId`）**
+   * ⇒ 策略仍完全无效、零报错。」
+   *
+   * ⇒ 装配方据它算出「本会话的起点」，再传给 `getAvailableAccount` 的
+   *   `rotationStartId` 参数（池那边本来就支持，见 `AccountPool.getAvailableAccount`）。
+   *
+   * ⚠️ **`undefined` 时必须与改动前逐字节相同**：装配方不传起点 ⇒
+   *    `getAvailableAccount` 走默认路径。
+   * ⚠️ 参数可选，是为了让**旧调用点**（单测替身、旧嵌入方）继续编译且行为不变。
+   */
+  readonly resolveUnlocked: (sessionId?: string) => Promise<OfficeAceCredential | undefined>
   /** 按 ref 读凭据（生产 = `officeaceAuth.readCredential(ref, ctx.credentials)`）。 */
   readonly readCredential: (ref: string) => Promise<OfficeAceCredential | undefined>
+  /**
+   * ★★★ **主代理起点账号**（2026-11-26 第四轮审计 P1-D）。
+   *
+   * 锁定态的 `decideSubagentStart` 之前**没传 `mainSessionStartId`** ⇒
+   * `effectiveMainStart = sameTierIds[0]`（**池首**）⇒ 用户看到「子代理参照池首」，
+   * 而不是「主代理实际在用的那个号」。
+   *
+   * 生产实现传 `index.ts` 的 `subagentMainStartIdOf(OFFICEACE.id, sessionId)`
+   * （它内部自己解析父会话，再取 `activeAccountOf ?? preferredRotationFor`）。
+   * ⚠️ 不传 ⇒ 行为与改动前逐字节相同。
+   */
+  readonly mainStartIdOf?: (sessionId: string) => string | undefined
+  /**
+   * ★★★ **父会话 id 解析器**（2026-11-26 第四轮审计 P0-C）。
+   *
+   * 锁定态的 `registerSubagentStartIfNeeded` 之前**只从分配表取 `parentSessionId`**，
+   * 而分配表又只能由这次登记写入 ⇒ **鸡生蛋**：`isSubagentHere` 恒 `false`
+   * ⇒ `decideSubagentStart` 在锁定态是**死代码**（实测调用一次后分配表仍 `undefined`）。
+   *
+   * ⚠️ 作者在旧注释里把它登记为「已知的首次请求缺口，等 `credential-resolver` 那条腿补上」
+   * —— 但 officeace **不走那条腿** ⇒ 那不是「首次缺口」，是**永久缺口**。
+   *
+   * 生产实现传 `index.ts` 的 `resolveSubagentParent`（同文件对 codearts 腿已用它兜底）。
+   */
+  readonly resolveSubagentParent?: (sessionId: string) => string | undefined
   /** 兼容路径：池里没有任何账号时读本机那份单凭据。 */
   readonly readStoredCredential: () => OfficeAceCredential | undefined
+  /**
+   * ★★★ **记下「本会话实际在用哪个号」**（2026-11-26 上游审计第二轮第 5 条）。
+   *
+   * ## 缺陷（审计原话）
+   *
+   * > 「`setActiveAccount` 调用点 **全仓只有 `resolver:728` 一处**；
+   * >   codearts / officeace **自建选号 ⇒ 从不写 `activeAccount`**（实测 `undefined`）
+   * >   ⇒ 对原报障两家**零作用**（仍参照下拉框）。」
+   *
+   * ⇒ 用户实际报障的两家恰恰吃不到「原点参照 = 主代理实际在用账号」这个新方向。
+   *
+   * ## 为什么是回调而不是直接传 pool
+   *
+   * 本模块对池只声明了**结构化最小接口**（`subagentPool`），直接传整个 `AccountPool`
+   * 会把「本模块需要什么」这个信息淹没 —— 也违背本模块既有的注入风格。
+   *
+   * ⚠️ **可选**：不注入时行为与改动前逐字节相同（单测替身 / 旧嵌入方）。
+   * ⚠️ `accountId === undefined` ⇒ **清空**（本次没选中任何号），
+   *    否则过期 id 会让子代理参照一个早已不用的号。
+   */
+  readonly reportActiveAccount?: (sessionId: string, accountId: string | undefined) => void
   /**
    * 读某个账号的订阅分桶。
    *
@@ -128,12 +207,35 @@ export interface OfficeAceLockDeps {
   readonly now?: () => number
   /** 临期窗口（毫秒），默认 `buddyExpiringWindowMs()`。 */
   readonly windowMs?: () => number
+  /**
+   * 「临期」子窗口（毫秒）。省略时经 `resolveImminentWindowMs` 从环境变量解析，
+   * 并**钳制到 `windowMs` 以内**（两个窗口是嵌套关系，见 `buddy-balance-rank.ts`）。
+   */
+  readonly imminentWindowMs?: () => number
+  /**
+   * ★★★ **子代理起点分配的池读能力**（2026-11-25，可选）。
+   *
+   * 本家**自建选号** ⇒ 用户给子代理配的起点策略原先对它**完全无效且零报错**。
+   *
+   * ⚠️ **必须可选**：单测替身与嵌入方不实现它 ⇒ 缺失时走既有路径
+   *（`decideSubagentStart` 内部全是可选链 ⇒ 恒判「没配」⇒ 选号逐字节不变）。
+   */
+  readonly subagentPool?: SubagentStartPoolLike
 }
 
-/** 两个桶的合计。 */
+/**
+ * 三个桶的合计。
+ *
+ * ⚠️ `imminent` 是 `expiring` 的**子量**（`0 <= imminent <= expiring`），
+ * 与 `src/buddy-balance-rank.ts` 的 `BuddyCreditSplit` **逐格同构**。
+ * 保留 `expiring` 的 15 天语义是刻意的：它是「锁定永久积分」的可用性判据
+ *（`split.expiring > 0` ⇒ 该号可烧），改含义会让锁定态误判。
+ */
 export interface OfficeAceCreditSplit {
   /** 窗口内到期的积分合计（锁定期间唯一可消耗的额度）。 */
   readonly expiring: number
+  /** {@link expiring} 的子量：其中临期子窗口内到期的部分。只在 `> 0` 时出现。 */
+  readonly imminent?: number
   /** 其余积分合计（≥ 窗口，或到期时间未知）。 */
   readonly permanent: number
 }
@@ -159,8 +261,29 @@ export function splitOfficeAceCreditsByExpiry(
   summary: OfficeAceSubscriptionSummary,
   now: number,
   windowMs: number,
+  /**
+   * 「临期」子窗口（毫秒）。
+   *
+   * ⚠️ **必填，与 `windowMs` 同款**（该处 :151-170 的注释解释过为什么去掉默认值）。
+   *
+   * 关键区别在于「忘了传会怎样」：
+   * - `windowMs` 取错 ⇒ 直接误烧/漏烧长期积分（不可撤回）；
+   * - `imminentMs` 取错 ⇒ 临期与短期的**归属**偏了，但「能不能烧」不变
+   *   （那个判据是 `expiring > 0`）。
+   *
+   * 即便如此仍然必填：给默认值后任何 3 参调用会传 `undefined`
+   * ⇒ `left < undefined` **恒为 false** ⇒ 临期档**静默消失**、日志零字。
+   * 本 PR 实测发现 6 处既有测试全是 3 参调用（当时靠 `undefined` 侥幸通过），
+   * 正是这个形态 —— 改成必填能让「忘了传」变成编译错误或立即显形。
+   */
+  imminentMs: number,
 ): OfficeAceCreditSplit {
   let expiring = 0
+  /**
+   * `expiring` 的子量。⚠️ 与 `expiring` **在同一分支里成对累加** ——
+   * 这是 `imminent <= expiring` 的唯一保证方式（与 buddy 那份同款写法）。
+   */
+  let imminent = 0
   let permanent = 0
   for (const group of summary.creditGroups) {
     // ⚠️ `expired` 与 buddy 的 `active` 语义**相反**：这里是「已失效请跳过」。
@@ -171,10 +294,22 @@ export function splitOfficeAceCreditsByExpiry(
     //    不是数值时间戳 —— 别顺手加 `> 1e12` 归一化（那是兄弟渠道的坑）。
     const end = typeof group.expiresAt === 'string' ? Date.parse(group.expiresAt) : Number.NaN
     const known = Number.isFinite(end) && end > 0
-    if (known && end - now < windowMs) expiring += remaining
-    else permanent += remaining
+    if (!known) { permanent += remaining; continue }
+    /**
+     * ⚠️⚠️ **边界方向与 buddy 严格一致**：`<` 才是窗口内。
+     * ⇒ 正好 `imminentMs` 的那笔算「短期」，不算临期。
+     *
+     * ⚠️ **本函数刻意不按 `end <= now` 单独拆 `expired` 桶**（与 buddy 的一处
+     * 已知差异，已登记为独立 issue）：已过期的桶仍会被 `end - now < windowMs`
+     * 判成 `expiring`。本 PR **不修**，因为那是与本功能无关的行为变更；
+     * 混进来会让评审焦点模糊。此处只保证 `imminent` 的判据与 buddy 同构。
+     */
+    const left = end - now
+    if (left < imminentMs) { imminent += remaining; expiring += remaining; continue }
+    if (left < windowMs) { expiring += remaining; continue }
+    permanent += remaining
   }
-  return { expiring, permanent }
+  return { expiring, permanent, ...imminent > 0 ? { imminent } : {} }
 }
 
 /**
@@ -217,6 +352,11 @@ export function createOfficeAceCredentialProvider(
 ): () => Promise<OfficeAceCredential | undefined> {
   const now = (): number => deps.now?.() ?? Date.now()
   const windowMs = (): number => deps.windowMs?.() ?? buddyExpiringWindowMs()
+  /**
+   * 临期子窗口：先取注入值/环境变量，再**钳制到 `windowMs` 以内**。
+   * ⚠️ 必须用当次生效的 `windowMs()`（而不是默认 15 天）—— 用户可能两个都改了。
+   */
+  const imminentMs = (): number => resolveImminentWindowMs(windowMs(), deps.imminentWindowMs?.())
   /** 只存**不花额度**的结论（见 `OFFICEACE_LOCK_PERMANENT_TTL_MS` 的表）。 */
   const cache = new Map<string, LockCacheEntry>()
 
@@ -251,7 +391,7 @@ export function createOfficeAceCredentialProvider(
     if (!read.ok) {
       verdict = { kind: 'unknown', errors: [read.error] }
     } else {
-      const split = splitOfficeAceCreditsByExpiry(read.summary, at, windowMs())
+      const split = splitOfficeAceCreditsByExpiry(read.summary, at, windowMs(), imminentMs())
       if (split.expiring > 0) {
         // ★ 有临期额度 ⇒ **不缓存**（见 TTL 注释）：这个结论要立刻花掉那笔额度。
         cache.delete(key)
@@ -263,12 +403,42 @@ export function createOfficeAceCredentialProvider(
     return verdict
   }
 
-  return async (): Promise<OfficeAceCredential | undefined> => {
-    // ① 未锁定 ⇒ 逐字走旧路径（零行为变化）。
-    if (!deps.permanentLocked()) return deps.resolveUnlocked()
+  /**
+   * @param sessionId 当前请求的会话 id（**可选**；2026-11-25 起由适配器透传）。
+   *
+   * ⚠️ 只用于**子代理起点分配**，不参与凭据解析本身。
+   * ⚠️ `undefined`（网关流量 / 单测 / 旧嵌入方）⇒ 选号与改动前**逐字节相同**。
+   */
+  const resolveCredential = async (
+    sessionId?: string,
+  ): Promise<OfficeAceCredential | undefined> => {
+    // ① 未锁定 ⇒ 旧路径 + **子代理起点旋转**（2026-11-26 上游审计 P1-c 修复）。
+    /**
+     * ## 缺陷（审计原话）
+     *
+     * > 「`officeace` 的接线只挂在 `permanentLocked()` 分支。
+     * >   **默认未锁定态第一条早退走 `resolveUnlocked`（不接 `sessionId`）**
+     * >   ⇒ 策略仍完全无效、零报错。」
+     *
+     * 而我上一版把 `registerSubagentStartIfNeeded` 接在了
+     * `orderAccountsForSubagent`（锁定态才走的函数）里 ⇒ 默认配置下
+     * **登记与起点都不生效**。
+     *
+     * ## 修法
+     *
+     * 未锁定态调 `resolveUnlocked(sessionId)` —— 由装配方
+     * （`index.ts` 的 `resolveOfficeAceCredential`）把它转成
+     * `getAvailableAccount(provider, model, undefined, rotationStartId)`。
+     *
+     * ⚠️ **`sessionId === undefined` 时逐字节不变**（网关流量 / 单测 / 旧嵌入方）：
+     * 装配方拿不到起点就不传 `rotationStartId`，`getAvailableAccount` 的行为与
+     * 改动前完全相同。
+     */
+    if (!deps.permanentLocked()) return deps.resolveUnlocked(sessionId)
 
     // ② 锁定 ⇒ 逐个候选账号判定「还有没有会近期作废的额度」。
-    const accounts = deps.accounts()
+    //    ⚠️ 子代理场景只改**遍历顺序**（起点排第一），见 orderAccountsForSubagent。
+    const accounts = orderAccountsForSubagent(deps.accounts(), sessionId)
     const errors: string[] = []
     for (const account of accounts) {
       const credential = await deps.readCredential(account.credentialRef)
@@ -278,7 +448,14 @@ export function createOfficeAceCredentialProvider(
         continue
       }
       const verdict = await classify(account.credentialRef, credential)
-      if (verdict.kind === 'credential') return verdict.credential
+      if (verdict.kind === 'credential') {
+        /**
+         * ★ **记下实际选中的号**（2026-11-26 上游审计第二轮第 5 条）。
+         * ⚠️ 必须是**真正返回凭据的那个**账号，不是循环的第一个。
+         */
+        if (sessionId !== undefined) deps.reportActiveAccount?.(sessionId, account.id)
+        return verdict.credential
+      }
       if (verdict.kind === 'unknown') errors.push(`${account.id}: ${verdict.errors.join('；')}`)
     }
 
@@ -299,6 +476,134 @@ export function createOfficeAceCredentialProvider(
       windowMs(),
     )
   }
+
+  /**
+   * ★★★ **子代理起点分配：只决定「遍历顺序」**（2026-11-25）。
+   *
+   * ## 为什么不是「只选一个」
+   *
+   * codearts 那类 provider 有「一次选一个号」的环节，故起点是**选中项**；
+   * 而本家在锁定态是**逐个试**（下面的 for 里撞到「有临期额度」的就返回）
+   * ⇒ 起点在这里的正确语义是**把那个号排到最前面**，其余顺序不变。
+   *
+   * | `decidedBy` | 语义 |
+   * |---|---|
+   * | `user-pick` / `pin` / `strategy` / `fixed-position` | 起点排第一（其余按原序跟在后面）|
+   *
+   * ⚠️ 未配置 / `follow` / 无 sessionId ⇒ `startId === undefined`
+   *    ⇒ **原样返回**（不复制、不排序）⇒ 零行为变化。
+   */
+  const orderAccountsForSubagent = (
+    accounts: readonly OfficeAceAccountRef[],
+    sessionId: string | undefined,
+  ): readonly OfficeAceAccountRef[] => {
+    const pool = deps.subagentPool
+    if (pool === undefined) return accounts
+    /**
+     * ★★★ **登记必须放在 `length <= 1` 早退之前**（2026-11-25 修 Bug 1）。
+     *
+     * ## 为什么不能放到后面
+     *
+     * 若只有 1 个账号时早退、不登记，那么「先用 1 个号跑一阵 → 用户加号」
+     * 之后，分配表是空的 ⇒ `slot` 兜底 0 ⇒ **所有子代理仍撞同一个号**。
+     *
+     * ⇒ 登记是「记录这个子代理的存在」，与「够不够错开」**无关**。
+     *
+     * ## 缺陷本体
+     *
+     * 本家原先**完全没有登记调用** ⇒ `decideSubagentStart` 读到的
+     * `assignment` 恒 `undefined` ⇒ `slot` 恒 0 ⇒ 用户报的
+     * 「子代理设置里面的帐号分布方式不成功」。
+     *
+     * ⚠️ 判据走共享的 `registerSubagentStartIfNeeded` —— 与
+     *    `credential-resolver` / `codearts` **同一份实现**。
+     *
+     * ✅ **父会话 id 的来源（2026-11-26 第四轮审计 P0-C 已修）**：
+     *
+     * 本模块确实拿不到 `index.ts` 的 `resolveSubagentParent`（那是该文件的局部闭包），
+     * 所以改为**从 `deps` 注入**（{@link OfficeAceLockDeps.resolveSubagentParent}，可选）。
+     *
+     * ⚠️⚠️ 这段注释此前写的是「只从已落盘的分配记录取 ⇒ 首次那一次不登记，
+     *    等 `credential-resolver` 补上，属**已知的首次请求缺口**」—— **那是错的**：
+     *    officeace **不走 `createCredentialResolver`**（自建选号）⇒ 没有「等它补上」的那一天。
+     *    实测结果：分配表**永远为空** ⇒ `isSubagentHere` 恒 `false` ⇒
+     *    `decideSubagentStart` **整条腿是死代码**（不是「首次缺口」，是**永久缺口**）。
+     *
+     * 现在：`分配表 ?? deps.resolveSubagentParent?.(sessionId)` —— 首次请求就能登记。
+     * 生产由 `index.ts` 传入 `resolveSubagentParent`。
+     */
+    try {
+      registerSubagentStartIfNeeded({
+        pool: pool as never,
+        providerId: OFFICEACE.id,
+        sessionId,
+        // ⚠️ 分配表读不到时用注入的解析器兜底 —— 否则「登记要求 parent 非空、
+        //    而 parent 只能由登记写入」就是鸡生蛋（P0-C）。
+        parentSessionId: pool.subagentAssignmentOf?.(OFFICEACE.id, sessionId)?.parentSessionId
+          ?? (sessionId === undefined ? undefined : deps.resolveSubagentParent?.(sessionId)),
+        setting: pool.subagentRotationFor?.(OFFICEACE.id),
+      })
+    } catch { /* 登记失败不影响选号 */ }
+    if (accounts.length <= 1) return accounts
+    /**
+     * ★★★ **必须在算起点前挡住主代理**（2026-11-26 上游审计 P0-1 修复）。
+     *
+     * ## 缺陷（审计原话）
+     *
+     * > 「`decideSubagentStart` 内部的早退是
+     * >   `if (sessionId === undefined || sessionId.length === 0) return …`。
+     * >   **主代理和子代理都有 `sessionId`** ⇒ **这条早退挡不住主代理**。」
+     *
+     * ⇒ 主代理只要配了子代理策略，自己就被改号。
+     * ⚠️ `credential-resolver` 那条腿有 `shouldDecideSubagentStartOnFirstUse`
+     *    （内含 `hasAssignment` 闸门），而**这一条腿没有** ⇒ 三条腿判据分叉。
+     *
+     * ## 判据与 `credential-resolver` **同源**
+     *
+     * ⚠️ 本模块拿不到 `preferredRotationFor`（那是 `AccountPool` 的方法，
+     *    而这里只声明了结构化的 `subagentPool`）⇒ 只查 `subagentAssignmentOf`。
+     *    对「主代理」这一格已经够：主代理**永不登记**分配表。
+     */
+    const isSubagentHere = sessionId !== undefined
+      && sessionId.length > 0
+      && pool.subagentAssignmentOf?.(OFFICEACE.id, sessionId) !== undefined
+    if (!isSubagentHere) return accounts
+    try {
+      // ⚠️ 必须传 `mainSessionStartId`，否则 `effectiveMainStart` 退化成**池首**（P1-D）。
+      const mainStartId = deps.mainStartIdOf?.(sessionId)
+      const decision = decideSubagentStart({
+        providerId: OFFICEACE.id,
+        sessionId,
+        candidateIds: accounts.map((a) => a.id),
+        ...(mainStartId === undefined ? {} : { mainSessionStartId: mainStartId }),
+        /**
+         * ⚠️ 本家无「积分为 0 就不可用」这道门（额度判据在 `classify` 里），
+         *    故恒 `true` —— 「允许烧永久积分」对它是无意义的概念。
+         */
+        allowPermanent: true,
+        pool,
+      })
+      if (decision.startId === undefined) return accounts
+      const head = accounts.find((a) => a.id === decision.startId)
+      /**
+       * ⚠️ 起点可能**不在候选里**（策略现算用全量启用账号取位次）⇒
+       *    那样就原样返回，**不要**硬插一个不存在的账号。
+       */
+      if (head === undefined) return accounts
+      return [head, ...accounts.filter((a) => a.id !== head.id)]
+    } catch {
+      /** ⚠️ 任何异常都不能影响选号（这是每发请求都要跑的路径）。 */
+      return accounts
+    }
+  }
+
+  /**
+   * ⚠️ **直接返回、不包一层 setter**：适配器契约已改为
+   * `credentialProvider?: (sessionId?: string) => Promise<...>`
+   *（见 `officeace-adapter.ts` 的同名选项）⇒ 会话 id 按请求透传，
+   * 无需可变状态（可变状态会让并发请求互相覆盖）。
+   */
+  return resolveCredential
 }
 
 /**
